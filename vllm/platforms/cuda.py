@@ -759,7 +759,7 @@ class CudaPlatformBase(Platform):
     @classmethod
     @cache
     def is_integrated_gpu(cls, device_id: int | None = 0) -> bool:
-        return bool(torch.cuda.get_device_properties(device_id).is_integrated)
+        return bool(cuda_get_device_properties(device_id, ("is_integrated",))[0])
 
     @classmethod
     def num_compute_units(cls, device_id: int = 0) -> int:

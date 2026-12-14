@@ -30,6 +30,7 @@ import pytest
 
 from vllm.exceptions import ChatTemplateResolutionError
 from vllm.multimodal.processing import BaseMultiModalProcessor, BaseProcessingInfo
+from vllm.platforms import current_platform
 from vllm.renderers.base import BaseRenderer
 from vllm.renderers.params import ChatParams
 
@@ -472,19 +473,26 @@ class TestEngineStartWarmupHook:
         mock_client.assert_called_once()
         assert mock_client.call_args.kwargs["renderer"] is renderer
 
-    def test_mp_client_starts_mm_warmup_only_with_renderer(self):
-        # MPClient must call renderer.start_mm_warmup_in_background when a
-        # renderer was given, and skip it (no crash) when not.
+    def test_mp_client_without_renderer_skips_mm_warmup(self):
         from vllm.v1.engine import core_client as cc
 
-        # No renderer: _start_mm_warmup is a no-op.
         client = cc.MPClient.__new__(cc.MPClient)
         client._renderer = None
         client._start_mm_warmup()
 
-        # With a renderer: it starts the background MM warmup.
+    @pytest.mark.parametrize("is_integrated", [False, True])
+    def test_mp_client_defers_mm_warmup_on_integrated_gpu(self, is_integrated):
+        # On integrated (UMA) GPUs the engine core sizes the KV cache from
+        # system-wide available memory, so the background warmup must not run
+        # concurrently with it; renderer.warmup() runs it after KV sizing.
+        from vllm.v1.engine import core_client as cc
+
         renderer = self._mock_renderer()
-        client2 = cc.MPClient.__new__(cc.MPClient)
-        client2._renderer = renderer
-        client2._start_mm_warmup()
-        renderer.start_mm_warmup_in_background.assert_called_once()
+        client = cc.MPClient.__new__(cc.MPClient)
+        client._renderer = renderer
+        with patch.object(
+            current_platform, "is_integrated_gpu", return_value=is_integrated
+        ):
+            client._start_mm_warmup()
+
+        assert renderer.start_mm_warmup_in_background.called is not is_integrated

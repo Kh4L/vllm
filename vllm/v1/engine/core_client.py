@@ -31,6 +31,7 @@ from vllm.distributed.elastic_ep.external_elastic_ep import (
 from vllm.envs import VLLM_ENGINE_READY_TIMEOUT_S
 from vllm.logger import init_logger
 from vllm.lora.request import LoRARequest
+from vllm.platforms import current_platform
 from vllm.renderers import BaseRenderer
 from vllm.tasks import SupportedTask
 from vllm.tracing import instrument
@@ -863,8 +864,18 @@ class MPClient(EngineCoreClient):
         # externally managed). Overlap the frontend MM warmup with the
         # engine-core model load. This is a no-op when no renderer was passed
         # (e.g. text-only serving or tests).
-        if self._renderer is not None:
-            self._renderer.start_mm_warmup_in_background()
+        if self._renderer is None:
+            return
+        # On integrated (UMA) GPUs the engine core sizes the KV cache from
+        # system-wide available memory, so warmup RAM allocated concurrently
+        # here would shrink it. renderer.warmup() runs it after KV sizing.
+        if current_platform.is_integrated_gpu():
+            logger.info(
+                "Deferring multi-modal warmup until after KV cache sizing "
+                "on an integrated GPU."
+            )
+            return
+        self._renderer.start_mm_warmup_in_background()
 
     def start_engine_core_monitor(self):
         """Start a monitor thread for engine core processes."""
