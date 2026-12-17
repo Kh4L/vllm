@@ -626,6 +626,14 @@ class FusedMoEExperts(ABC):
     def process_weights_after_loading(self, layer: torch.nn.Module) -> None:  # noqa: B027
         pass
 
+    def eplb_expert_weights(self, layer: torch.nn.Module) -> list[ExpertWeight] | None:
+        """The layer's expert tensors as EPLB should address them, one row
+        per local slot, when the experts keep their slots somewhere other
+        than the layer's `[num_local_experts, ...]` parameters (for example
+        in tiers, as `TieredExpertWeight`). None (the default): EPLB uses
+        views of the parameters."""
+        return None
+
     # Experts whose kernels need a load-time FP8 weight layout may define
     # `prepare_fp8_weights(layer, w13, w2, w13_scale, w2_scale, w13_input_scale,
     # w2_input_scale) -> (w13, w2, w13_scale, w2_scale)` as a static method.
@@ -634,14 +642,6 @@ class FusedMoEExperts(ABC):
     # w13, w2, w13_scale, w2_scale, w13_bias, w2_bias, activation_key) ->
     # Mxfp4MoEWeights`. `activation_key` is the activation the experts run.
     # Anything else they need comes from `layer.moe_config`.
-
-    def eplb_expert_weights(self, layer: torch.nn.Module) -> list[ExpertWeight] | None:
-        """The layer's expert tensors as EPLB should address them, one row
-        per local slot, when the experts keep their slots somewhere other
-        than the layer's `[num_local_experts, ...]` parameters (for example
-        in tiers, as `TieredExpertWeight`). None (the default): EPLB uses
-        views of the parameters."""
-        return None
 
     # Tensors this object allocates that its kernels read.
     kept_constants: tuple[str, ...] = ()

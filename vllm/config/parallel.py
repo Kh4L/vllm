@@ -44,7 +44,7 @@ def get_min_num_redundant_experts(num_logical_experts: int, ep_size: int) -> int
 ExpertPlacementStrategy = Literal["linear", "round_robin"]
 DistributedExecutorBackend = Literal["ray", "mp", "uni", "external_launcher"]
 DataParallelBackend = Literal["ray", "mp"]
-EPLBPolicyOption = Literal["default"]
+EPLBPolicyOption = Literal["default", "incremental"]
 DCPCommBackend = Literal["ag_rs", "a2a"]
 DBOSchedule = Literal["dispatch-combine-overlap", "all-reduce-overlap"]
 EPLBCommunicatorBackend = Literal[
@@ -222,8 +222,22 @@ class EPLBConfig:
 
     policy: EPLBPolicyOption | str | None = None
     """Built-in or platform-defined policy name. None selects the platform default
-    ("default" on built-in platforms). Validated by the platform.
+    ("default" on built-in platforms). Validated by the platform. Built-in:
+    - "default": place every expert from scratch at each rearrangement
+      (balanced packing, after DeepSeek EPLB). Most experts change rank each
+      time.
+    - "incremental": start from the current placement and apply, per MoE
+      layer, the expert swaps (and, with redundant experts, replica
+      re-targets) that lower the most-loaded rank's load the most, at most
+      `max_moves_per_rank` per rank. A rearrangement moves a small, bounded
+      part of the weights, and the transfer buffer holds only that many
+      experts per weight tensor.
     """
+
+    max_moves_per_rank: int = Field(default=8, gt=0)
+    """With `policy="incremental"`: how many expert slots of one rank a
+    rearrangement may change, per MoE layer. Bounds the bytes each
+    rearrangement moves and the size of the transfer buffer."""
 
     communicator: EPLBCommunicatorBackend | str | None = None
     """
@@ -265,8 +279,11 @@ class EPLBConfig:
     near-equal load do not move back and forth."""
 
     def compile_factors(self) -> CompileFactors:
-        # When experts change tiers does not change the graph.
-        return get_compile_factors(self, ignored_factors={"tier_hysteresis"})
+        # Tier decisions and migration limits do not change the graph.
+        return get_compile_factors(
+            self,
+            ignored_factors={"tier_hysteresis", "max_moves_per_rank"},
+        )
 
     @property
     def migration_batching_enabled(self) -> bool:

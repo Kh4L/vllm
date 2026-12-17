@@ -56,10 +56,14 @@ from .eplb_communicator import EplbCommunicator, create_eplb_communicator
 from .eplb_utils import CpuGpuEvent
 from .expert_weights import (
     fast_slot_count,
-    new_expert_buffer,
     order_slots_by_tier,
 )
-from .policy import EPLB_POLICIES, AbstractEplbPolicy, EplbStats
+from .policy import (
+    EPLB_POLICIES,
+    AbstractEplbPolicy,
+    EplbStats,
+    IncrementalEplbPolicy,
+)
 from .policy_process import EplbPolicyProcess
 from .rebalance_execute import (
     AsyncEplbLayerResult,
@@ -472,6 +476,9 @@ class EplbState:
         """
         Exception that stopped the async worker thread, if any.
         """
+        self.last_rearrange_changed: bool = False
+        """Whether the last synchronous rearrangement changed any expert slot.
+        The same on every EP rank (the placement follows all-reduced loads)."""
         self.device_index: int | None = None
         """
         Device index for the async EPLB worker thread.
@@ -529,8 +536,13 @@ class EplbState:
         Async planning runs a serialized copy in a persistent CPU subprocess.
         Synchronous planning and profiling use this instance on the main thread.
         """
-        policy = self.parallel_config.eplb_config.policy
-        return EPLB_POLICIES["default" if policy is None else policy]()
+        eplb_config = self.parallel_config.eplb_config
+        policy = EPLB_POLICIES[
+            "default" if eplb_config.policy is None else eplb_config.policy
+        ]
+        if issubclass(policy, IncrementalEplbPolicy):
+            return policy.configured(eplb_config.max_moves_per_rank)
+        return policy()
 
     def add_model(
         self,
@@ -695,10 +707,18 @@ class EplbState:
             assert backend is not None, (
                 "EPLB communicator backend must be set by ParallelConfig"
             )
+            num_buffer_rows = self._transfer_buffer_rows(
+                model.expert_weights[0][0].shape[0]
+            )
             expert_buffer = (
                 None
                 if backend == "symm_mem"
-                else [new_expert_buffer(w) for w in model.expert_weights[0]]
+                else [
+                    torch.empty(
+                        (num_buffer_rows, *w.shape[1:]), dtype=w.dtype, device=w.device
+                    )
+                    for w in model.expert_weights[0]
+                ]
             )
             communicator = self.create_model_communicator(
                 group_coordinator=get_eplb_group(),
@@ -746,19 +766,46 @@ class EplbState:
         physical_to_logical_map: torch.Tensor,
         load: torch.Tensor,
         num_ranks: int,
+        old_physical_to_logical_map: torch.Tensor,
     ) -> torch.Tensor:
         """The policy's placement with each rank's most-loaded experts in its
-        fast slots, for layers whose slots are in tiers (CPU tensors)."""
+        fast slots, for layers whose slots are in tiers (CPU tensors).
+
+        When the transfer buffer is sized for a bounded rearrangement, the
+        tier step's swaps share the bound with the policy's moves: a rank
+        changes at most that many slots against the old placement."""
         if model_state.fast_slots is None:
             return physical_to_logical_map
+        num_local = physical_to_logical_map.shape[1] // num_ranks
+        rows = self._transfer_buffer_rows(num_local)
         ordered = order_slots_by_tier(
             physical_to_logical_map.numpy(),
             load.float().numpy(),
             model_state.fast_slots,
             num_ranks,
             self.parallel_config.eplb_config.tier_hysteresis,
+            previous=old_physical_to_logical_map.numpy(),
+            max_changed_per_rank=rows if rows < num_local else None,
         )
         return torch.from_numpy(ordered)
+
+    def _transfer_buffer_rows(self, num_local_experts: int) -> int:
+        """Rows of the transfer buffer per expert tensor: one per local expert,
+        or, when the policy bounds how many slots of a rank a rearrangement
+        changes (`incremental`), that bound. The bounded size needs a
+        communicator that is handed buffer rows (not one that addresses the
+        buffer by expert row itself) and a fixed set of ranks."""
+        config = self.parallel_config.eplb_config
+        bounded = (
+            isinstance(self.policy, IncrementalEplbPolicy)
+            and config.communicator
+            in ("torch_nccl", "torch_gloo", "torch_xccl", "pynccl")
+            and not config.migration_batching_enabled
+            and not self.parallel_config.enable_elastic_ep
+        )
+        if not bounded:
+            return num_local_experts
+        return min(num_local_experts, config.max_moves_per_rank)
 
     def prepare_forward(
         self,
@@ -1168,6 +1215,7 @@ class EplbState:
             )
 
         # Get new expert mappings
+        self.last_rearrange_changed = False
         for eplb_model_state, global_expert_load_window in zip(
             self.model_states.values(), global_expert_load_windows
         ):
@@ -1202,6 +1250,7 @@ class EplbState:
                     new_physical_to_logical_map,
                     load_window_cpu,
                     num_gpus,
+                    old_physical_to_logical_map,
                 )
 
                 skip_rearrange = False
@@ -1229,6 +1278,12 @@ class EplbState:
                             proposed_imbalance,
                         )
 
+                if not skip_rearrange and not is_profile:
+                    self.last_rearrange_changed |= bool(
+                        (old_physical_to_logical_map != new_physical_to_logical_map)
+                        .any()
+                        .item()
+                    )
                 if not skip_rearrange:
                     # Update expert weights
                     assert eplb_model_state.communicator is not None

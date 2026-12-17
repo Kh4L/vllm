@@ -16,6 +16,7 @@ steps:
   - tests/distributed/test_eplb_extension_hooks.py
   - tests/distributed/eplb_single_rank.py
   - tests/distributed/test_eplb_slot_tiers.py
+  - tests/distributed/test_eplb_incremental_policy.py
   - vllm/config/parallel.py
   - vllm/platforms/interface.py
   - vllm/model_executor/layers/fused_moe/expert_slot_tiers.py
@@ -29,6 +30,7 @@ steps:
   - pytest -v -s tests/distributed/test_eplb_utils.py
   - pytest -v -s tests/distributed/test_eplb_extension_hooks.py
   - pytest -v -s tests/distributed/test_eplb_slot_tiers.py
+  - pytest -v -s tests/distributed/test_eplb_incremental_policy.py
   mirror:
     amd:
       automatic_shard: true

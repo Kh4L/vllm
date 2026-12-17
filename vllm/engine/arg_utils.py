@@ -596,8 +596,8 @@ class EngineArgs:
     offload_backend: OffloadBackend = OffloadConfig.offload_backend
     cpu_offload_gb: float = UVAOffloadConfig.cpu_offload_gb
     cpu_offload_params: set[str] = get_field(UVAOffloadConfig, "cpu_offload_params")
-    cpu_offload_stage_min_tokens: int = UVAOffloadConfig.cpu_offload_stage_min_tokens
     cpu_offload_per_expert: bool = UVAOffloadConfig.cpu_offload_per_expert
+    cpu_offload_stage_min_tokens: int = UVAOffloadConfig.cpu_offload_stage_min_tokens
     cpu_offload_stage_prefetch: bool = UVAOffloadConfig.cpu_offload_stage_prefetch
     offload_group_size: int = PrefetchOffloadConfig.offload_group_size
     offload_num_in_group: int = PrefetchOffloadConfig.offload_num_in_group
@@ -1515,11 +1515,11 @@ class EngineArgs:
             "--cpu-offload-params", **uva_kwargs["cpu_offload_params"]
         )
         offload_group.add_argument(
-            "--cpu-offload-stage-min-tokens",
-            **uva_kwargs["cpu_offload_stage_min_tokens"],
+            "--cpu-offload-per-expert", **uva_kwargs["cpu_offload_per_expert"]
         )
         offload_group.add_argument(
-            "--cpu-offload-per-expert", **uva_kwargs["cpu_offload_per_expert"]
+            "--cpu-offload-stage-min-tokens",
+            **uva_kwargs["cpu_offload_stage_min_tokens"],
         )
         offload_group.add_argument(
             "--cpu-offload-stage-prefetch",
@@ -2973,8 +2973,8 @@ class EngineArgs:
             uva=UVAOffloadConfig(
                 cpu_offload_gb=self.cpu_offload_gb,
                 cpu_offload_params=self.cpu_offload_params,
-                cpu_offload_stage_min_tokens=self.cpu_offload_stage_min_tokens,
                 cpu_offload_per_expert=self.cpu_offload_per_expert,
+                cpu_offload_stage_min_tokens=self.cpu_offload_stage_min_tokens,
                 cpu_offload_stage_prefetch=self.cpu_offload_stage_prefetch,
             ),
             prefetch=PrefetchOffloadConfig(

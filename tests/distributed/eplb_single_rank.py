@@ -28,6 +28,7 @@ from vllm.distributed import (
     initialize_model_parallel,
 )
 from vllm.distributed.eplb.eplb_state import EplbState
+from vllm.distributed.eplb.policy import EplbStats
 from vllm.distributed.parallel_state import get_ep_group
 from vllm.model_executor.models.interfaces import MixtureOfExperts
 
@@ -238,3 +239,12 @@ def _random_map(rng: np.random.Generator, logical: int, physical: int) -> np.nda
         [np.arange(logical), rng.integers(0, logical, physical - logical)]
     )
     return rng.permutation(slots).astype(np.int64)
+
+
+def plan(policy, weight, num_replicas, num_groups, num_nodes, num_ranks, old=None):
+    """`policy`'s placement for `weight` (a policy class or instance)."""
+    if isinstance(policy, type):
+        policy = policy()
+    return policy.rebalance_experts(
+        EplbStats(weight, num_replicas, num_groups, num_nodes, num_ranks), old
+    )
