@@ -292,6 +292,7 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing | `"default"` |
 | `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `tier_hysteresis` | With expert slots in tiers (for example `--cpu-offload-per-expert`), a rearrangement moves an expert from a slow slot into a rank's least-loaded fast slot only while it carries more than this times that expert's load | `1.1` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
 
