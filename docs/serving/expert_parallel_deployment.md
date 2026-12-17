@@ -296,6 +296,10 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `tier_hysteresis` | With expert slots in tiers (for example `--cpu-offload-per-expert`), a rearrangement moves an expert from a slow slot into a rank's least-loaded fast slot only while it carries more than this times that expert's load | `1.1` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
+| `tier_policy` | Tier admission signal: `"load"` uses windowed token counts; `"lfru"` uses aged frequency and recency, on one CUDA rank with incremental EPLB, `rebalance: true` and no replicas | `"load"` |
+| `tier_frequency_half_life` | Real forwards after which an LFRU observation contributes half its original frequency | `256` |
+| `tier_recency_scale` | Forwards of inactivity that halve an LFRU score, in addition to frequency aging | `128` |
+| `tier_max_migration_bytes` | LFRU payload limit across all layers of one model per rearrangement, including promoted/demoted packed weights and scales. Intermediate buffer traffic is additional. | `268435456` (256 MiB) |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
@@ -388,6 +392,84 @@ This overhead equals `NUM_MOE_LAYERS * BYTES_PER_EXPERT * (NUM_TOTAL_EXPERTS + N
 For DeepSeekV3, this is approximately `2.4 GB` for one redundant expert per EP rank.
 
 The `symm_mem` communicator requires all EP ranks in one NVLink domain (MNNVL across nodes). It allocates its one-layer receive buffer in symmetric memory instead of regular memory, and senders write into it directly, so it uses no more memory than the other backends.
+
+### Expert slot tiers (per-expert CPU offload)
+
+With `--cpu-offload-per-expert`, `--cpu-offload-gb` is spent on routed expert
+slots instead of whole parameters in module order: every MoE decoder layer
+keeps the same number of its local slots in pinned host memory, read by the
+kernels through UVA, and the rest in device memory. EPLB places the experts:
+after each rearrangement the most-loaded experts of each rank sit in its device
+slots (`tier_hysteresis`). It works on a single GPU too, where the tiers are
+EPLB's only work.
+
+CUDA requires host NUMA virtual-memory support,
+a single GPU, and contiguous expert-major NVFP4 or MXFP4 weights whose packed
+shape survives kernel preparation. CUDA tiers keep scales in device memory,
+and move weights and their scales together when an expert changes slots.
+Unsupported CUDA formats fail explicitly; sleep mode is not supported.
+
+On CUDA, LFRU uses logical expert identities so changing physical slots does
+not discard their histories. Every real forward contributes at most once per
+selected expert, including host-resident experts and executed speculative
+positions. A large prefill cannot contribute thousands of observations to a
+single expert in one forward. The score is aged frequency divided by
+`1 + inactive_forwards / tier_recency_scale`. Dummy warmups do not contribute.
+The router still selects exactly the same experts; LFRU changes their storage.
+Each process starts with the default expert placement and empty LFRU history;
+placement adapts to traffic during the run.
+
+```bash
+vllm serve <NVFP4 or MXFP4 MoE model> \
+  --enable-expert-parallel --enable-eplb \
+  --cpu-offload-gb <host-budget-GiB> --cpu-offload-per-expert \
+  --eplb-config '{"policy":"incremental","tier_policy":"lfru","max_moves_per_rank":2,"window_size":128,"step_interval":128,"communicator":"torch_gloo"}'
+```
+
+`max_moves_per_rank` bounds changed slots per layer, including both sides of
+a swap. LFRU additionally bounds payload across all layers with
+`tier_max_migration_bytes`; the best score gain per copied byte is admitted
+first. Both directions and all moved scales count against that limit;
+intermediate buffer reads/writes consume additional memory bandwidth.
+With `log_balancedness`, logs include cumulative fast-tier routed-token and
+distinct-expert accesses, plus committed migration payload bytes.
+The async worker stages moves and publishes each layer's mapping only
+after its weight copies are ready. CUDA virtual addresses and physical backing
+remain fixed for graph replay. Host allocations round to driver granularity;
+the startup log reports the actual packed-weight bytes in each memory tier.
+Allow additional device memory for scales, migration buffers, optional UVA
+staging, graphs, and KV cache.
+
+#### DeepSeek V4.1 Flash on DGX Station
+
+For a single GB300 DGX Station, this configuration keeps vision enabled and
+uses DSpark speculative decoding with dynamic expert placement:
+
+```bash
+vllm serve deepseek-ai/DeepSeek-V4.1-Flash-1214 \
+  --max-model-len 131072 \
+  --max-num-seqs 16 \
+  --max-num-batched-tokens 16384 \
+  --kv-cache-memory-bytes 4294967296 \
+  --cpu-offload-gb 60 \
+  --cpu-offload-per-expert \
+  --enable-expert-parallel \
+  --enable-eplb \
+  --eplb-config '{"policy":"incremental","tier_policy":"lfru","communicator":"torch_gloo","window_size":16,"step_interval":4,"max_moves_per_rank":2}' \
+  --speculative-config '{"method":"dspark","num_speculative_tokens":5,"draft_enable_eplb":false,"enable_adaptive_verification":true}'
+```
+
+This recipe uses five adaptive speculative tokens. `draft_enable_eplb=false` disables EPLB for the draft; the target model
+still uses EPLB for dynamic expert placement. Omitting `--speculative-config`
+disables speculation. Prefix caching and host RAM storage for Engram tables
+are enabled by default.
+
+The 60 GiB expert budget is a starting point for unstaged serving. Raising it puts more
+routed expert weights in host memory, leaving more device memory for vision,
+speculation and KV cache. Engram tables and other host allocations are additional
+to this budget. Check the startup logs for actual expert-tier allocation and
+KV capacity. `--max-num-seqs 16` permits up to 16 scheduled sequences; it does
+not reserve enough KV memory for 16 simultaneous requests at the maximum length.
 
 ### Example Command
 

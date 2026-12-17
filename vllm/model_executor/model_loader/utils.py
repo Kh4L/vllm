@@ -200,6 +200,11 @@ def process_weights_after_loading(
                 if shared_expert_loader is not None:
                     shared_expert_loader.finalize(module)
                 quant_method.process_weights_after_loading(module)
+                expert_tiers = getattr(module, "expert_tiers", None)
+                if expert_tiers is not None:
+                    expert_tiers.finalize(
+                        module, getattr(quant_method, "moe_kernel", None)
+                    )
             # process_weights_after_loading may swap in freshly-created
             # Parameters (e.g. FP8 requantization), which are stamped with the
             # global rank in BasevLLMParameter.__init__. Re-reconcile their TP

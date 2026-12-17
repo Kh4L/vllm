@@ -3210,6 +3210,11 @@ def test_draft_without_draft_eplb_count_drops_initial_placement(
     assert target_parallel_config.eplb_config.initial_placement == plan
 
 
+def test_eplb_lfru_requires_rebalancing():
+    with pytest.raises(ValueError, match="rebalance=True"):
+        EPLBConfig(rebalance=False, tier_policy="lfru")
+
+
 def test_initial_placement_rejects_other_placement_strategy(
     monkeypatch: pytest.MonkeyPatch,
 ):

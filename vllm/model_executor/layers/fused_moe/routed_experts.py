@@ -242,7 +242,7 @@ class RoutedExperts(PluggableLayer):
             moe_quant_params,
         )
         if self.expert_tiers is not None:
-            moe_quant_params["num_experts"] = self.expert_tiers.num_fast
+            moe_quant_params["num_experts"] = self.expert_tiers.num_weight_slots
 
         # A layer in slot tiers hands EPLB the tiers' weights, which the
         # platform admitted for this method; any other layer needs the method.
@@ -1484,13 +1484,16 @@ class RoutedExperts(PluggableLayer):
             and name not in NON_EXPERT_WEIGHTS
         )
 
-        return [
+        expert_weights = [
             weight.view(self.local_num_experts, -1)
             for name, weight in weights
             if name not in NON_EXPERT_WEIGHTS
             and weight.shape != torch.Size([])
             and not name.startswith(NON_EXPERT_PREFIXES)
         ]
+        if self.expert_tiers is not None:
+            return self.expert_tiers.expert_weights(expert_weights)
+        return expert_weights
 
     #
     # Execution

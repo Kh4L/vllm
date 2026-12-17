@@ -201,13 +201,29 @@ def cpu_group(tmp_path):
 class _ExpertModel(torch.nn.Module):
     """Small real expert weight owner for control-plane and transfer checks."""
 
-    def __init__(self):
+    def __init__(self, num_layers=1):
         super().__init__()
-        self.weight = torch.nn.Parameter(
-            torch.arange(16).reshape(4, 2, 2).float(), False
+        self.weights = torch.nn.ParameterList(
+            torch.nn.Parameter(
+                torch.arange(16).reshape(4, 2, 2).float() + 16 * layer, False
+            )
+            for layer in range(num_layers)
         )
-        self.expert_weights = [[self.weight]]
-        self.num_moe_layers = 1
+        self.expert_weights = [[weight] for weight in self.weights]
+        self.num_moe_layers = num_layers
+        self.num_physical_experts = 4
+        self.num_logical_experts = 4
+        self.num_expert_groups = 1
+        self.moe_layers = torch.nn.ModuleList()
+        for layer, weight in enumerate(self.weights):
+            module = torch.nn.Module()
+            module.register_parameter("weight", weight)
+            module.layer_name = f"model.layers.{layer}.mlp.experts"
+            self.moe_layers.append(module)
+
+    @property
+    def weight(self):
+        return self.weights[0]
 
 
 class _ModelState(EplbModelState):
@@ -243,10 +259,11 @@ class _State(EplbState):
         return self.selected_policy
 
 
-def _make_model_state(cpu_group, mapping):
-    model = _ExpertModel()
+def _make_model_state(cpu_group, mapping, fast_slots=None):
+    num_layers = mapping.shape[0]
+    model = _ExpertModel(num_layers)
     logical, replicas = compute_logical_maps(mapping, 4)
-    loads = torch.zeros(1, 4, dtype=torch.int64)
+    loads = torch.zeros(num_layers, 4, dtype=torch.int64)
     return _State.model_state_cls(
         physical_to_logical_map=mapping,
         physical_to_logical_map_buffer=mapping,
@@ -254,8 +271,8 @@ def _make_model_state(cpu_group, mapping):
         logical_replica_count=replicas,
         expert_load_pass=loads,
         expert_load_pass_buffer=loads,
-        expert_load_window=torch.zeros(4, 1, 4, dtype=torch.int64),
-        last_expert_load=torch.ones(1, 4, dtype=torch.int64),
+        expert_load_window=torch.zeros(4, num_layers, 4, dtype=torch.int64),
+        last_expert_load=torch.ones(num_layers, 4, dtype=torch.int64),
         model_name="expert-test",
         model=model,
         expert_buffer=[torch.empty_like(model.weight)],
@@ -263,6 +280,7 @@ def _make_model_state(cpu_group, mapping):
         eplb_stats=None,
         device_index=None,
         communicator=TorchDistGlooStagedEplbCommunicator(cpu_group),
+        fast_slots=fast_slots,
     )
 
 
@@ -354,6 +372,63 @@ def test_sync_commit_updates_maps_before_device_work(model_state):
     torch.testing.assert_close(
         model_state.logical_to_physical_map[0, :, 0], torch.tensor([1, 0, 3, 2])
     )
+
+
+@pytest.mark.parametrize("changed_layers", [(), (1,), (0, 2), (3,)])
+def test_tier_cycle_publishes_only_changed_layers_and_final_completion(
+    cpu_group, changed_layers
+):
+    """A sparse tier plan must not consume a forward per unchanged layer."""
+    target = torch.arange(4).repeat(4, 1)
+    for layer in changed_layers:
+        target[layer] = torch.tensor([2, 1, 0, 3])
+
+    class Policy(DefaultEplbPolicy):
+        def rebalance_experts(self, stats, old_global_expert_indices=None):
+            return target.clone()
+
+    state = _State(Policy())
+    state.is_async = True
+    model = _make_model_state(cpu_group, torch.arange(4).repeat(4, 1), [2] * 4)
+    original = [weight.detach().clone() for weight in model.model.weights]
+    model.rebalanced = True
+    model.eplb_stats = EplbStats(torch.ones(4, 4, dtype=torch.int64), 4, 1, 1, 1)
+    state.model_states["test"] = model
+    errors = []
+    done = threading.Event()
+
+    def transfer():
+        try:
+            _transfer_cycle(state, None, False)
+        except Exception as error:
+            errors.append(error)
+        finally:
+            done.set()
+
+    worker = threading.Thread(target=transfer, daemon=True)
+    worker.start()
+    try:
+        deadline = time.monotonic() + 10
+        while not done.is_set():
+            if model.pending_result is not None:
+                model._move_to_workspace(0)
+            assert time.monotonic() < deadline
+            done.wait(0.001)
+        assert not errors, errors
+        assert model.committed_layers == sorted(set(changed_layers) | {3})
+        assert not model.rebalanced
+        assert model.pending_result is None
+        torch.testing.assert_close(
+            model.physical_to_logical_map, target, rtol=0, atol=0
+        )
+        for layer, weight in enumerate(model.model.weights):
+            torch.testing.assert_close(
+                weight, original[layer][target[layer]], rtol=0, atol=0
+            )
+    finally:
+        state.async_worker_stop.set()
+        worker.join(timeout=5)
+        assert not worker.is_alive()
 
 
 class _GatedPolicy(DefaultEplbPolicy):

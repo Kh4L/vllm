@@ -27,12 +27,15 @@ _ERROR_NOT_PERMITTED = 800
 _ERROR_NOT_SUPPORTED = 801
 _MEM_ALLOCATION_TYPE_PINNED = 1
 _MEM_LOCATION_TYPE_DEVICE = 1
+_MEM_LOCATION_TYPE_HOST_NUMA = 3
 _MEM_ALLOC_GRANULARITY_MINIMUM = 0
 _MEM_ACCESS_FLAGS_PROT_READWRITE = 3
 _MEM_ALLOCATION_COMP_NONE = 0
 MEM_HANDLE_TYPE_POSIX_FILE_DESCRIPTOR = 1
 _DEVICE_ATTRIBUTE_GPU_DIRECT_RDMA_WITH_CUDA_VMM_SUPPORTED = 110
 _DEVICE_ATTRIBUTE_HANDLE_TYPE_FABRIC_SUPPORTED = 128
+_DEVICE_ATTRIBUTE_HOST_NUMA_ID = 134
+_DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED = 141
 MEM_HANDLE_TYPE_FABRIC = 0x8
 _IMEX_CHANNELS = "/dev/nvidia-caps-imex-channels/channel*"
 
@@ -360,6 +363,52 @@ class CudaVmmDriver(VmmDriver):
             ctypes.byref(flag), attribute, device_index
         )
         return result == _SUCCESS and bool(flag.value)
+
+    def host_numa_node(self, device_index: int) -> int | None:
+        """Closest host NUMA node when CUDA can map its memory through VMM."""
+        if not self._device_attribute(
+            _DEVICE_ATTRIBUTE_HOST_NUMA_VIRTUAL_MEMORY_MANAGEMENT_SUPPORTED,
+            device_index,
+        ):
+            return None
+        node = ctypes.c_int(-1)
+        self._check(
+            self._lib.cuDeviceGetAttribute(
+                ctypes.byref(node), _DEVICE_ATTRIBUTE_HOST_NUMA_ID, device_index
+            )
+        )
+        return node.value if node.value >= 0 else None
+
+    @staticmethod
+    def _host_alloc_prop(numa_node: int) -> _MemAllocationProp:
+        if numa_node < 0:
+            raise ValueError("Host VMM allocations require a nonnegative NUMA node")
+        prop = _MemAllocationProp()
+        prop.type = _MEM_ALLOCATION_TYPE_PINNED
+        prop.location.type = _MEM_LOCATION_TYPE_HOST_NUMA
+        prop.location.id = numa_node
+        return prop
+
+    def host_granularity(self, numa_node: int) -> int:
+        prop = self._host_alloc_prop(numa_node)
+        granularity = ctypes.c_size_t()
+        self._check(
+            self._fns["get_granularity"](
+                ctypes.byref(granularity),
+                ctypes.byref(prop),
+                _MEM_ALLOC_GRANULARITY_MINIMUM,
+            )
+        )
+        return granularity.value
+
+    def create_host(self, size: int, numa_node: int) -> int:
+        """Create pinned physical host pages on `numa_node`."""
+        prop = self._host_alloc_prop(numa_node)
+        handle = MemHandle()
+        self._check(
+            self._fns["create"](ctypes.byref(handle), size, ctypes.byref(prop), 0)
+        )
+        return handle.value
 
     def supports_gpudirect_rdma_with_vmm(self, device_index: int) -> bool:
         """Return whether the device supports GPUDirect RDMA on VMM allocations."""

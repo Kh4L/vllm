@@ -75,6 +75,11 @@ def run_rebalance_experts(
         eplb_stats.global_expert_load_window = (
             eplb_stats.global_expert_load_window.cpu()
         )
+        tier_scores = (
+            model_state.tier_scores.cpu()
+            if model_state.tier_scores is not None
+            else None
+        )
     # Compute new expert mappings for the model
     policy = eplb_state.policy_process or eplb_state.policy
     new_physical_to_logical_map = policy.rebalance_experts(
@@ -87,6 +92,7 @@ def run_rebalance_experts(
         eplb_stats.global_expert_load_window,
         eplb_stats.num_gpus,
         physical_to_logical_map_cpu,
+        tier_scores,
     )
     assert new_physical_to_logical_map.device == torch.device("cpu")
 
@@ -233,6 +239,19 @@ def _transfer_cycle(
 
             assert physical_to_logical_map_cpu is not None
             assert new_physical_to_logical_map is not None
+            if (
+                model_state.fast_slots is not None
+                and eplb_cpu_group.size() == 1
+                and not is_profile
+                and layer_idx < num_layers - 1
+                and torch.equal(
+                    physical_to_logical_map_cpu[layer_idx],
+                    new_physical_to_logical_map[layer_idx],
+                )
+            ):
+                # The final layer still acknowledges completion of the cycle.
+                layer_idx += 1
+                continue
             transfer_metadata = transfer_layer(
                 old_layer_indices=physical_to_logical_map_cpu[layer_idx],
                 new_layer_indices=new_physical_to_logical_map[layer_idx],

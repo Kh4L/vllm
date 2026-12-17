@@ -124,6 +124,8 @@ def order_slots_by_tier(
     hysteresis: float,
     previous: np.ndarray | None = None,
     max_changed_per_rank: int | None = None,
+    row_bytes: Sequence[int] | None = None,
+    max_migration_bytes: int | None = None,
 ) -> np.ndarray:
     """Keep the most-loaded experts of each rank in its fast slots.
 
@@ -144,6 +146,12 @@ def order_slots_by_tier(
             slots of the rank hold another expert than in `previous` (the policy's
             own changes count), so a bounded transfer buffer still fits.
         max_changed_per_rank: the bound, or None (no bound).
+        row_bytes: bytes of all packed weights and scales for one expert,
+            per layer. Required with `max_migration_bytes`.
+        max_migration_bytes: model-wide payload limit for one-rank tier swaps.
+            Both promoted and demoted rows count. Candidates compete by score
+            gain per copied byte, with stable tie-breaking. The incoming policy
+            placement must equal `previous` (no rank or replica changes).
 
     Returns:
         The new [layers, num_physical] map.
@@ -152,6 +160,17 @@ def order_slots_by_tier(
     out = phy2log.copy()
     num_layers, num_physical = phy2log.shape
     per_rank = num_physical // num_ranks
+    if max_migration_bytes is not None and (
+        num_ranks != 1
+        or previous is None
+        or not np.array_equal(previous, phy2log)
+        or row_bytes is None
+        or len(row_bytes) != num_layers
+        or any(size <= 0 for size in row_bytes)
+        or max_migration_bytes < 0
+    ):
+        raise ValueError("Byte-bounded tiers require unchanged single-rank placement")
+    candidates = []
     for layer in range(num_layers):
         fast = fast_slots[layer]
         if fast is None or fast >= per_rank:
@@ -167,20 +186,30 @@ def order_slots_by_tier(
             slow_idx = np.arange(base + fast, base + per_rank)
             hot = slow_idx[np.argsort(-slot_load[slow_idx], kind="stable")]
             cold = fast_idx[np.argsort(slot_load[fast_idx], kind="stable")]
-            was = None
-            if previous is not None and max_changed_per_rank is not None:
-                was = previous[layer]
-                ours = slice(base, base + per_rank)
-                changed = int((row[ours] != was[ours]).sum())
             for s, f in zip(hot, cold):
                 if slot_load[s] <= hysteresis * max(slot_load[f], 0.0):
                     break
-                if was is not None and max_changed_per_rank is not None:
-                    delta = int(row[f] != was[s]) + int(row[s] != was[f])
-                    delta -= int(row[s] != was[s]) + int(row[f] != was[f])
-                    if changed + delta > max_changed_per_rank:
-                        continue
-                    changed += delta
-                row[s], row[f] = row[f], row[s]
-                slot_load[s], slot_load[f] = slot_load[f], slot_load[s]
+                cost = 2 * row_bytes[layer] if row_bytes is not None else 0
+                gain = slot_load[s] - slot_load[f]
+                candidates.append((gain / max(cost, 1), layer, base, s, f, cost))
+    if max_migration_bytes is not None:
+        candidates.sort(key=lambda candidate: -candidate[0])
+    copied_bytes = 0
+    for _, layer, base, s, f, cost in candidates:
+        row = out[layer]
+        if previous is not None and max_changed_per_rank is not None:
+            was = previous[layer]
+            ours = slice(base, base + per_rank)
+            changed = int((row[ours] != was[ours]).sum())
+            delta = int(row[f] != was[s]) + int(row[s] != was[f])
+            delta -= int(row[s] != was[s]) + int(row[f] != was[f])
+            if changed + delta > max_changed_per_rank:
+                continue
+        if (
+            max_migration_bytes is not None
+            and copied_bytes + cost > max_migration_bytes
+        ):
+            continue
+        row[s], row[f] = row[f], row[s]
+        copied_bytes += cost
     return out

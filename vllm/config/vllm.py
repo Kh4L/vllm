@@ -3547,7 +3547,26 @@ class VllmConfig:
         )
 
         pc = self.parallel_config
-        if selects_expert_tiers(self.offload_config):
+        tiered = selects_expert_tiers(self.offload_config)
+        if pc.eplb_config.tier_policy == "lfru" and (
+            not tiered
+            or not current_platform.is_cuda()
+            or pc.world_size * pc.data_parallel_size != 1
+            or pc.eplb_config.num_redundant_experts not in (None, 0)
+            or pc.eplb_config.policy != "incremental"
+            or pc.eplb_config.max_moves_per_rank < 2
+        ):
+            raise ValueError(
+                "LFRU requires CUDA expert tiers, one rank without redundant "
+                "experts, and incremental EPLB with at least two moves per rank."
+            )
+        if tiered:
+            if (
+                current_platform.is_cuda()
+                and self.model_config is not None
+                and self.model_config.enable_sleep_mode
+            ):
+                raise ValueError("CUDA expert tiers do not support sleep mode yet.")
             if not pc.enable_eplb:
                 raise ValueError(
                     "--cpu-offload-per-expert places experts with EPLB: add "

@@ -745,8 +745,6 @@ class AutoGPTQMoEMethod(FusedMoEMethodBase):
             routing_tables=layer._expert_routing_tables(),
         )
         self.moe_kernel.fused_experts.process_weights_after_loading(layer)
-        if layer.expert_tiers is not None:
-            layer.expert_tiers.finalize(layer, self.moe_kernel)
 
     def get_fused_moe_quant_config(self, layer: RoutedExperts) -> FusedMoEQuantConfig:
         if self.wna16_moe_backend == WNA16MoEBackend.HUMMING:

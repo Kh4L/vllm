@@ -22,6 +22,7 @@ from vllm.distributed.eplb.expert_weights import (
     order_slots_by_tier,
 )
 from vllm.distributed.eplb.rebalance_execute import move_from_buffer, move_to_buffer
+from vllm.distributed.eplb.tier_lfru import TierLfruHistory
 
 from .eplb_single_rank import (
     FakeMoEModel,
@@ -146,12 +147,15 @@ def test_one_rank_rearrangement_moves_hot_experts_into_fast_slots(monkeypatch):
     assert phy2log[1, :3].tolist() == [0, 1, 2]  # already the hottest
     assert physical_rows_hold(model, state)
     assert set(written) == {0, 1, 2, 5, 6, 7}
+    assert model_state.tier_migrated_slots == 6
+    assert model_state.tier_migrated_bytes == 6 * (8 + 4) * 4
     # the same load again: nothing moves, nothing is written
     written.clear()
     _window(state, [[1, 1, 1, 0, 2, 40, 50, 60], [9, 8, 7, 1, 1, 1, 1, 1]])
     state.rearrange()
     assert model_state.physical_to_logical_map.tolist() == phy2log.tolist()
     assert written == []
+    assert model_state.tier_migrated_slots == 6
 
 
 @pytest.mark.parametrize("seed", [0, 1, 2])
@@ -220,6 +224,49 @@ def test_tier_step_stays_within_a_change_budget():
     assert set(out[0, :3]) == {3, 4, 5}
 
 
+@pytest.mark.parametrize("budget", [0, 15, 16, 31, 32, 47, 48, 1000])
+def test_tier_migration_byte_budget_spans_layers_and_preserves_experts(budget):
+    previous = np.tile(np.arange(4), (2, 1))
+    scores = np.array([[1.0, 2.0, 11.0, 12.0], [1.0, 2.0, 31.0, 32.0]])
+    row_bytes = [8, 16]
+    out = order_slots_by_tier(
+        previous,
+        scores,
+        [2, 2],
+        1,
+        1.1,
+        previous=previous,
+        max_changed_per_rank=2,
+        row_bytes=row_bytes,
+        max_migration_bytes=budget,
+    )
+    changed = (out != previous).sum(axis=1)
+    assert int(changed @ np.array(row_bytes)) <= budget
+    assert max(changed) <= 2
+    np.testing.assert_array_equal(np.sort(out, axis=1), previous)
+    if budget >= 32:
+        assert 3 in out[1, :2]  # Better gain per copied byte wins across layers.
+    if budget >= 48:
+        assert 3 in out[0, :2]
+    if budget < 16:
+        np.testing.assert_array_equal(out, previous)
+
+
+def test_tier_byte_budget_rejects_unaccounted_policy_moves():
+    previous = np.array([[0, 1, 2, 3]])
+    with pytest.raises(ValueError, match="unchanged single-rank"):
+        order_slots_by_tier(
+            np.array([[1, 0, 2, 3]]),
+            np.ones((1, 4)),
+            [2],
+            1,
+            1.1,
+            previous=previous,
+            row_bytes=[8],
+            max_migration_bytes=32,
+        )
+
+
 @pytest.mark.usefixtures("one_rank_ep")
 def test_bounded_rearrangement_with_tiers_stays_within_the_buffer(monkeypatch):
     # incremental policy: the transfer buffer holds max_moves_per_rank rows, so
@@ -241,3 +288,60 @@ def test_bounded_rearrangement_with_tiers_stays_within_the_buffer(monkeypatch):
     # the bounded steps reach the same hot set as the unbounded one
     assert set(phy2log[0, :3].tolist()) == {5, 6, 7}
     assert phy2log[1, :3].tolist() == [0, 1, 2]
+
+
+def test_lfru_history_follows_logical_experts_across_placement_changes():
+    history = TierLfruHistory(2, 5, torch.device("cuda"), 1, 4)
+    frequency = torch.zeros(2, 5)
+    last_seen = torch.zeros(2, 5, dtype=torch.int64)
+    for step in range(1, 17):
+        placement = torch.tensor(
+            [[(i + step) % 5 for i in range(5)], [(4 - i + step) % 5 for i in range(5)]]
+        )
+        logical_counts = torch.tensor(
+            [[1, 0, step % 2, 0, 65536], [0, 9, 0, step % 3, 0]]
+        )
+        physical_counts = logical_counts.gather(1, placement)
+        history.observe(physical_counts.cuda(), placement.cuda())
+        used = logical_counts > 0
+        frequency = frequency * 0.5 + used
+        last_seen = torch.where(used, step, last_seen)
+        torch.testing.assert_close(history.frequency.cpu(), frequency, rtol=0, atol=0)
+        torch.testing.assert_close(history.last_seen.cpu(), last_seen, rtol=0, atol=0)
+        expected = frequency / (1 + (step - last_seen).float() / 4)
+        torch.testing.assert_close(history.scores().cpu(), expected, rtol=0, atol=0)
+
+
+def test_lfru_resists_a_one_off_scan_then_adapts_to_a_sustained_shift():
+    history = TierLfruHistory(1, 4, torch.device("cuda"), 8, 4)
+    placement = torch.arange(4, device="cuda")[None]
+    hot = torch.tensor([[1, 1, 0, 0]], device="cuda")
+    for _ in range(16):
+        history.observe(hot, placement)
+    history.observe(torch.tensor([[0, 0, 65536, 65536]], device="cuda"), placement)
+    snapshot = history.scores()
+    assert snapshot[0, 0] > snapshot[0, 2]
+    for _ in range(16):
+        history.observe(torch.tensor([[0, 0, 1, 1]], device="cuda"), placement)
+    scores = history.scores()
+    assert scores[0, 2] > scores[0, 0]
+    assert snapshot[0, 0] > snapshot[0, 2]  # Snapshot must not track live history.
+
+
+def test_lfru_counts_fast_accesses_before_moves_and_excludes_warmup():
+    history = TierLfruHistory(1, 5, torch.device("cuda"), 8, 4, [2])
+    counts = torch.tensor([[3, 7, 0, 2, 9]], dtype=torch.int32, device="cuda")
+    placement = torch.arange(5, device="cuda")[None]
+    history.warmup(counts, placement)
+    assert history.step == 0
+    assert torch.count_nonzero(history.access_counts).item() == 0
+    assert torch.count_nonzero(history.frequency).item() == 0
+    history.observe(counts, placement)
+    torch.testing.assert_close(
+        history.access_counts.cpu(), torch.tensor([[10, 21, 2, 4]]), rtol=0, atol=0
+    )
+    placement = torch.tensor([[4, 1, 2, 3, 0]], device="cuda")
+    history.observe(counts.gather(1, placement), placement)
+    torch.testing.assert_close(
+        history.access_counts.cpu(), torch.tensor([[26, 42, 4, 8]]), rtol=0, atol=0
+    )

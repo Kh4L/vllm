@@ -45,7 +45,8 @@ class UVAOffloadConfig:
 
     cpu_offload_per_expert: bool = False
     """Spend `cpu_offload_gb` on routed expert slots instead of whole
-    parameters, on platforms that implement it (needs --enable-eplb). Every
+    parameters (CUDA: native-layout NVFP4/MXFP4 on one GPU with host NUMA
+    VMM support; needs --enable-eplb). Every
     MoE decoder layer keeps the same number of its local expert slots in
     pinned host memory, read by the kernels through UVA, and the rest in
     device memory. EPLB places the experts: its load statistics decide which
