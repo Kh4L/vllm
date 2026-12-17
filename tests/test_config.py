@@ -51,6 +51,7 @@ from vllm.config.compilation import CompilationMode, CUDAGraphMode, PassConfig
 from vllm.config.kernel import IrOpPriorityConfig
 from vllm.config.load import LoadConfig
 from vllm.config.mamba import MambaBackendEnum
+from vllm.config.offload import OffloadConfig, UVAOffloadConfig
 from vllm.config.profiler import ProfilerConfig
 from vllm.config.quantization import QuantizationConfigArgs
 from vllm.config.speculative import _validate_qwen3_omni_dspark
@@ -3563,6 +3564,43 @@ def test_dspark_draft_eplb_can_be_disabled(
     assert target_parallel_config.enable_eplb
     assert target_parallel_config.eplb_config.num_redundant_experts == 4
     assert target_parallel_config.eplb_config.initial_placement == plan
+
+
+@pytest.mark.skip_global_cleanup
+@pytest.mark.skipif(not current_platform.is_cuda(), reason="CUDA expert tier config")
+def test_dspark_target_expert_tiers_preserve_draft_eplb_opt_out(tmp_path: Path):
+    """Draft construction must validate tier requirements on the target only."""
+    from vllm.v1.worker.gpu.spec_decode.dspark.utils import _get_dspark_vllm_config
+
+    target_model_config = _write_deepseek_v41_config(tmp_path / "target")
+    parallel_config = ParallelConfig(
+        enable_expert_parallel=True,
+        enable_eplb=True,
+        eplb_config=EPLBConfig(num_redundant_experts=0),
+    )
+    speculative_config = SpeculativeConfig(
+        method="dspark",
+        num_speculative_tokens=1,
+        target_model_config=target_model_config,
+        target_parallel_config=parallel_config,
+        draft_enable_eplb=False,
+    )
+    target_config = VllmConfig(
+        model_config=target_model_config,
+        parallel_config=parallel_config,
+        speculative_config=speculative_config,
+        offload_config=OffloadConfig(
+            uva=UVAOffloadConfig(cpu_offload_gb=1, cpu_offload_per_expert=True)
+        ),
+    )
+
+    draft_config = _get_dspark_vllm_config(target_config)
+
+    assert not draft_config.parallel_config.enable_eplb
+    assert draft_config.parallel_config.eplb_config.num_redundant_experts == 0
+    assert target_config.parallel_config.enable_eplb
+    assert draft_config.model_config is target_model_config
+    assert target_config.offload_config.uva.cpu_offload_per_expert
 
 
 @pytest.mark.skip_global_cleanup
