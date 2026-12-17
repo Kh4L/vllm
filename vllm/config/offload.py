@@ -71,6 +71,11 @@ class UVAOffloadConfig:
     Steps inside CUDA graphs never stage. CUDA only.
     """
 
+    cpu_offload_stage_prefetch: bool = False
+    """With staging on, keep two buffers per staged weight shape and copy
+    the next layer's weights on a side stream while the current layer's
+    experts kernel runs."""
+
     @field_validator("cpu_offload_stage_min_tokens", mode="before")
     @classmethod
     def _parse_auto(cls, value: Any) -> Any:
@@ -85,9 +90,15 @@ class UVAOffloadConfig:
         return max((max_cudagraph_capture_size or 0) + 1, 512)
 
     def compile_factors(self) -> CompileFactors:
-        """The staging threshold only acts inside the opaque moe_forward op."""
+        """Provide the factors used for hashing UVAOffloadConfig. The staging
+        threshold and prefetch are left out: they only act inside the opaque
+        moe_forward op."""
         return get_compile_factors(
-            self, ignored_factors={"cpu_offload_stage_min_tokens"}
+            self,
+            ignored_factors={
+                "cpu_offload_stage_min_tokens",
+                "cpu_offload_stage_prefetch",
+            },
         )
 
 
