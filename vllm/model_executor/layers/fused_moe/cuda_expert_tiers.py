@@ -17,7 +17,55 @@ from vllm.utils.vmm_driver import CudaVmmDriver, get_vmm_driver
 logger = init_logger(__name__)
 
 
-class MixedExpertAllocation:
+class _MappedExpertTensor:
+    shape: tuple[int, ...]
+    dtype: torch.dtype
+    device_index: int
+    num_bytes: int
+    reserved_bytes: int
+    base_ptr: int
+    _driver: CudaVmmDriver
+    _mappings: list[tuple[int, int, int | None]]
+
+    @property
+    def __cuda_array_interface__(self) -> dict[str, Any]:
+        return {
+            "shape": (self.num_bytes,),
+            "strides": None,
+            "typestr": "|u1",
+            "data": (self.base_ptr, False),
+            "version": 3,
+        }
+
+    def tensor(self) -> torch.Tensor:
+        return (
+            torch.as_tensor(self, device=torch.device("cuda", self.device_index))
+            .view(self.dtype)
+            .view(self.shape)
+        )
+
+    def _release(self) -> None:
+        driver = self._driver
+        driver.ensure_context(self.device_index)
+        if self._mappings:
+            torch.accelerator.synchronize(self.device_index)
+        while self._mappings:
+            offset, size, owned_handle = self._mappings[-1]
+            driver.unmap(self.base_ptr + offset, size)
+            if owned_handle is not None:
+                driver.release(owned_handle)
+            self._mappings.pop()
+        if self.base_ptr:
+            driver.free_reserved(self.base_ptr, self.reserved_bytes)
+            self.base_ptr = 0
+
+    def __del__(self) -> None:
+        if not sys.is_finalizing() and hasattr(self, "_driver"):
+            with suppress(Exception):
+                self._release()
+
+
+class MixedExpertAllocation(_MappedExpertTensor):
     """A contiguous tensor with an HBM prefix and a host-backed suffix.
 
     Physical backing never changes during execution. EPLB moves expert contents
@@ -41,7 +89,7 @@ class MixedExpertAllocation:
         self.device_index = device_index
         self.num_bytes = math.prod(shape) * dtype.itemsize
         self.base_ptr = 0
-        self._mappings: list[tuple[int, int, int]] = []
+        self._mappings = []
         driver = get_vmm_driver()
         if not isinstance(driver, CudaVmmDriver):
             raise ValueError("Mixed expert allocations require CUDA")
@@ -83,41 +131,109 @@ class MixedExpertAllocation:
             self._release()
             raise
 
-    @property
-    def __cuda_array_interface__(self) -> dict[str, Any]:
-        return {
-            "shape": (self.num_bytes,),
-            "strides": None,
-            "typestr": "|u1",
-            "data": (self.base_ptr, False),
-            "version": 3,
-        }
-
     def tensor(self) -> torch.Tensor:
-        return (
-            torch.as_tensor(self, device=torch.device("cuda", self.device_index))
-            .view(self.dtype)
-            .view(self.shape)
-        )
+        tensor = super().tensor()
+        tensor._vllm_mixed_expert_allocation = self
+        return tensor
 
-    def _release(self) -> None:
-        driver = self._driver
-        driver.ensure_context(self.device_index)
-        if self._mappings:
-            torch.accelerator.synchronize(self.device_index)
-        while self._mappings:
-            offset, size, handle = self._mappings[-1]
-            driver.unmap(self.base_ptr + offset, size)
-            driver.release(handle)
-            self._mappings.pop()
-        if self.base_ptr:
-            driver.free_reserved(self.base_ptr, self.reserved_bytes)
-            self.base_ptr = 0
+    def staging_buffer(self) -> "CudaExpertStagingBuffer":
+        return CudaExpertStagingBuffer(self)
+
+
+class _DeviceStagingStorage:
+    def __init__(self, source: MixedExpertAllocation) -> None:
+        self.driver = source._driver
+        self.device_index = source.device_index
+        self.num_bytes = source.host_bytes
+        self.handle: int | None = None
+        self.driver.ensure_context(self.device_index)
+        self.handle = self.driver.create(self.num_bytes, self.device_index)
 
     def __del__(self) -> None:
-        if not sys.is_finalizing() and hasattr(self, "_driver"):
+        if not sys.is_finalizing() and self.handle is not None:
             with suppress(Exception):
-                self._release()
+                self.driver.ensure_context(self.device_index)
+                self.driver.release(self.handle)
+                self.handle = None
+
+
+class _StagedExpertView(_MappedExpertTensor):
+    def __init__(
+        self, source: MixedExpertAllocation, cold: _DeviceStagingStorage
+    ) -> None:
+        self.shape, self.dtype = source.shape, source.dtype
+        self.device_index = source.device_index
+        self.num_bytes, self.reserved_bytes = source.num_bytes, source.reserved_bytes
+        self.base_ptr = 0
+        self._mappings = []
+        self._driver = source._driver
+        # Pin borrowed handles until the last tensor releases this mapping.
+        self._owners = (source, cold)  # unref: ignore[unused-attribute]
+        driver = self._driver
+        driver.ensure_context(self.device_index)
+        try:
+            self.base_ptr = driver.reserve(self.reserved_bytes)
+            if source.hbm_bytes:
+                handle = source._mappings[0][2]
+                assert handle is not None
+                driver.map(self.base_ptr, source.hbm_bytes, handle)
+                self._mappings.append((0, source.hbm_bytes, None))
+            assert cold.handle is not None
+            driver.map(self.base_ptr + source.hbm_bytes, cold.num_bytes, cold.handle)
+            self._mappings.append((source.hbm_bytes, cold.num_bytes, None))
+            driver.set_access(self.base_ptr, self.reserved_bytes, self.device_index)
+        except BaseException:
+            self._release()
+            raise
+
+
+class CudaExpertStagingBuffer:
+    """One reusable cold buffer with a fixed hot-prefix alias for each weight.
+
+    The caller orders copies, consumers and migration writes with streams/events.
+    Views retain both backing allocations and never remap during execution.
+    """
+
+    def __init__(self, source: MixedExpertAllocation) -> None:
+        if source.host_bytes == 0:
+            raise ValueError("Staging needs a nonempty host-backed suffix")
+        self._cold = _DeviceStagingStorage(source)
+        self._layout = self._layout_of(source)
+        self._views: dict[MixedExpertAllocation, torch.Tensor] = {}
+        self.allocated_bytes = source.host_bytes
+
+    @staticmethod
+    def _layout_of(source: MixedExpertAllocation) -> tuple:
+        return (
+            source.shape,
+            source.dtype,
+            source.device_index,
+            source.hbm_bytes,
+            source.host_bytes,
+        )
+
+    def for_weight(self, weight: torch.Tensor) -> torch.Tensor:
+        source = getattr(weight, "_vllm_mixed_expert_allocation", None)
+        if (
+            not isinstance(source, MixedExpertAllocation)
+            or self._layout_of(source) != self._layout
+            or weight.data_ptr() != source.base_ptr
+            or tuple(weight.shape) != source.shape
+            or weight.dtype != source.dtype
+            or not weight.is_contiguous()
+        ):
+            raise ValueError("Staging requires the original mixed expert layout")
+        view = self._views.get(source)
+        if view is None:
+            view = self._views[source] = _StagedExpertView(source, self._cold).tensor()
+        return view
+
+    def copy_(self, weight: torch.Tensor, *, non_blocking: bool) -> None:
+        view = self.for_weight(weight)
+        start = self._layout[3]
+        view.view(-1).view(torch.uint8)[start:].copy_(
+            weight.view(-1).view(torch.uint8)[start:], non_blocking=non_blocking
+        )
 
 
 class CudaExpertTiers(ExpertSlotTiers):
@@ -128,6 +244,7 @@ class CudaExpertTiers(ExpertSlotTiers):
         self.hbm_bytes = 0
         self.host_bytes = 0
         self._weights: dict[str, torch.Tensor] = {}
+        self._allocations: dict[str, MixedExpertAllocation] = {}
 
     @property
     def num_weight_slots(self) -> int:
@@ -158,7 +275,9 @@ class CudaExpertTiers(ExpertSlotTiers):
             data.copy_(param.data)
             param.data = data
             param._vllm_is_uva_offloaded = True
+            param._vllm_mixed_expert_allocation = allocation
             self._weights[name] = data
+            self._allocations[name] = allocation
             host_bytes += allocation.host_bytes
             hbm_bytes += allocation.hbm_bytes
         self.hbm_bytes = hbm_bytes
@@ -192,6 +311,7 @@ class CudaExpertTiers(ExpertSlotTiers):
                 data.copy_(param.data)
                 param.data = data
             param._vllm_is_uva_offloaded = True
+            param._vllm_mixed_expert_allocation = self._allocations[name]
 
     def expert_weights(self, weights: list[torch.Tensor]) -> list[ExpertWeight]:
         from vllm.model_executor.offloader import get_offloader

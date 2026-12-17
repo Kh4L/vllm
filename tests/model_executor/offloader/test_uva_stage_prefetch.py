@@ -150,6 +150,20 @@ def test_ring_alternates_buffers(dev):
     assert len(stager._rings) == 1
 
 
+def test_initial_prefetch_waits_for_prior_weight_writes(dev):
+    """The first copy must not race a loader's pending compute-stream write."""
+    layers = _layers(1)
+    dev.compute.ops.append(lambda: layers[0].fill_(7) is not None)
+    stager = UVAExpertStager(min_tokens=1, prefetch=True)
+    reads = []
+    _step(stager, dev, layers, reads)
+    # Give the copy stream every opportunity to run before the producer.
+    while dev.streams[1].step():
+        pass
+    dev.drain()
+    assert len(reads) == 1 and reads[0][1]
+
+
 def test_layer_order_is_learned_from_the_calls(dev):
     stager = UVAExpertStager(min_tokens=1, prefetch=True)
     layers = _layers(5)

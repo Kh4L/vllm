@@ -4,7 +4,7 @@
 
 from collections.abc import Generator
 from contextlib import nullcontext
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import torch
 import torch.nn as nn
@@ -19,6 +19,34 @@ from vllm.utils.mem_utils import format_gib
 from vllm.utils.platform_utils import is_uva_available
 
 logger = init_logger(__name__)
+
+if TYPE_CHECKING:
+    from vllm.model_executor.layers.fused_moe.cuda_expert_tiers import (
+        CudaExpertStagingBuffer,
+    )
+
+
+def _stage_buffer(weight: torch.Tensor) -> "torch.Tensor | CudaExpertStagingBuffer":
+    allocation = getattr(weight, "_vllm_mixed_expert_allocation", None)
+    if allocation is not None:
+        return allocation.staging_buffer()
+    return torch.empty_strided(
+        weight.shape, weight.stride(), dtype=weight.dtype, device=weight.device
+    )
+
+
+def _stage_view(
+    buffer: "torch.Tensor | CudaExpertStagingBuffer", weight: torch.Tensor
+) -> torch.Tensor:
+    return buffer if isinstance(buffer, torch.Tensor) else buffer.for_weight(weight)
+
+
+def _stage_bytes(buffer: "torch.Tensor | CudaExpertStagingBuffer") -> int:
+    return (
+        buffer.numel() * buffer.element_size()
+        if isinstance(buffer, torch.Tensor)
+        else buffer.allocated_bytes
+    )
 
 
 class _PrefetchRing:
@@ -36,29 +64,26 @@ class _PrefetchRing:
         device = weight.device
         mod = torch.get_device_module(device)
         self._mod = mod
-        self.bufs = [
-            torch.empty_strided(
-                weight.shape, weight.stride(), dtype=weight.dtype, device=device
-            )
-            for _ in range(2)
-        ]
+        self.bufs = [_stage_buffer(weight) for _ in range(2)]
         self.stream = mod.Stream(device)
         self.owner: list[int | None] = [None, None]
         self.ready: list[Any] = [None, None]
-        self.free: list[Any] = [None, None]
+        initialized = mod.Event()
+        initialized.record(mod.current_stream())
+        self.free: list[Any] = [initialized, initialized]
         self.last: int | None = None
         self.next: dict[int, torch.Tensor] = {}
         self.prev: torch.Tensor | None = None
         logger.info(
             "Allocated 2 x %s GiB buffers to prefetch UVA-offloaded %s %s (%s).",
-            format_gib(weight.numel() * weight.element_size()),
+            format_gib(_stage_bytes(self.bufs[0])),
             slot,
             tuple(weight.shape),
             weight.dtype,
         )
 
     @staticmethod
-    def _copy(dst: torch.Tensor, src: torch.Tensor) -> None:
+    def _copy(dst: "torch.Tensor | CudaExpertStagingBuffer", src: torch.Tensor) -> None:
         dst.copy_(src, non_blocking=True)
 
     def invalidate(self) -> None:
@@ -101,7 +126,7 @@ class _PrefetchRing:
         upcoming = self.next.get(id(weight))
         if upcoming is not None and id(upcoming) not in self.owner:
             self._load(1 - i, upcoming)
-        return self.bufs[i]
+        return _stage_view(self.bufs[i], weight)
 
 
 class UVAExpertStager:
@@ -109,8 +134,9 @@ class UVAExpertStager:
     at least `min_tokens` tokens (0 disables), see
     `UVAOffloadConfig.cpu_offload_stage_min_tokens`.
 
-    One buffer per (slot, shape, stride, dtype, device) is shared by all
-    layers. The copy and the kernel reading the buffer are issued on the same
+    One buffer per (slot, layout, device) is shared by matching layers. CUDA
+    expert tiers alias the existing HBM prefix and stage only host-backed bytes.
+    The copy and the kernel reading the buffer are issued on the same
     stream, so layer l+1's copy waits for layer l's kernel. Under DBO both
     micro-batches use one compute stream, so the caller must not yield between
     staging and the experts kernel.
@@ -118,7 +144,7 @@ class UVAExpertStager:
 
     def __init__(self, min_tokens: int, prefetch: bool = False):
         self.min_tokens = min_tokens
-        self._buffers: dict[tuple, torch.Tensor] = {}
+        self._buffers: dict[tuple, torch.Tensor | CudaExpertStagingBuffer] = {}
         self.prefetch = prefetch
         self._rings: dict[tuple, _PrefetchRing] = {}
 
@@ -138,7 +164,17 @@ class UVAExpertStager:
             or torch.accelerator.current_stream().is_capturing()
         ):
             return weight
-        key = (slot, tuple(weight.shape), weight.stride(), weight.dtype, weight.device)
+        allocation = getattr(weight, "_vllm_mixed_expert_allocation", None)
+        if allocation is not None and allocation.host_bytes == 0:
+            return weight
+        key = (
+            slot,
+            tuple(weight.shape),
+            weight.stride(),
+            weight.dtype,
+            weight.device,
+            allocation.hbm_bytes if allocation is not None else None,
+        )
         if self.prefetch:
             ring = self._rings.get(key)
             if ring is None:
@@ -148,19 +184,17 @@ class UVAExpertStager:
         if buf is None:
             # First allocated by the profiling run, so the KV cache accounts
             # for it.
-            buf = torch.empty_strided(
-                weight.shape, weight.stride(), dtype=weight.dtype, device=weight.device
-            )
+            buf = _stage_buffer(weight)
             self._buffers[key] = buf
             logger.info(
                 "Allocated a %s GiB buffer to stage UVA-offloaded %s %s (%s).",
-                format_gib(buf.numel() * buf.element_size()),
+                format_gib(_stage_bytes(buf)),
                 slot,
                 tuple(weight.shape),
                 weight.dtype,
             )
         buf.copy_(weight, non_blocking=True)
-        return buf
+        return _stage_view(buf, weight)
 
 
 class UVAOffloader(BaseOffloader):

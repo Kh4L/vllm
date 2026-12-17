@@ -440,6 +440,13 @@ the startup log reports the actual packed-weight bytes in each memory tier.
 Allow additional device memory for scales, migration buffers, optional UVA
 staging, graphs, and KV cache.
 
+With CUDA expert tiers, UVA staging reuses the existing HBM pages and copies
+only the host-backed suffix into device staging storage. Layers with the same
+layout share one cold buffer, or two with `--cpu-offload-stage-prefetch`.
+The buffer size follows the physical host-backed byte range, including page
+rounding, rather than the full expert tensor. Migration invalidates prefetched
+copies before reuse. Ordinary UVA weights still use full-tensor staging.
+
 #### DeepSeek V4.1 Flash on DGX Station
 
 For a single GB300 DGX Station, this configuration keeps vision enabled and
