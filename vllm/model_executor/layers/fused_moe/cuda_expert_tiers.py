@@ -327,6 +327,22 @@ class CudaExpertTiers(ExpertSlotTiers):
         ]
 
 
+def _num_moe_layers(hf: Any) -> int:
+    ffn_layer_types = getattr(hf, "ffn_layer_types", None)
+    if ffn_layer_types is not None:
+        count = sum(layer_type == "moe" for layer_type in ffn_layer_types)
+        if count > 0:
+            return count
+    pattern = getattr(hf, "hybrid_layer_pattern", None) or getattr(
+        hf, "hybrid_override_pattern", None
+    )
+    if isinstance(pattern, str) and "E" in pattern:
+        return pattern.count("E")
+    if getattr(hf, "moe_layer_freq", 1) != 1:
+        raise ValueError("CUDA expert tiers require consecutive MoE decoder layers")
+    return hf.num_hidden_layers - getattr(hf, "first_k_dense_replace", 0)
+
+
 def maybe_tier(
     layer_name: str,
     moe_config: Any,
@@ -355,9 +371,7 @@ def maybe_tier(
         raise ValueError("CUDA expert tiers currently require a single GPU")
     if expert_map_manager.num_fused_shared_experts:
         raise ValueError("CUDA expert tiers do not support fused shared expert slots")
-    num_layers = hf.num_hidden_layers - getattr(hf, "first_k_dense_replace", 0)
-    if getattr(hf, "moe_layer_freq", 1) != 1:
-        raise ValueError("CUDA expert tiers require consecutive MoE decoder layers")
+    num_layers = _num_moe_layers(hf)
     return CudaExpertTiers(
         moe_config.num_local_experts,
         int(offload_config.uva.cpu_offload_gb * 2**30) // num_layers,

@@ -7,11 +7,14 @@ import weakref
 import pytest
 import torch
 
+from types import SimpleNamespace
+
 from vllm.distributed.eplb.expert_weights import TieredExpertWeight
 from vllm.distributed.eplb.rebalance_execute import copy_rows
 from vllm.model_executor.layers.fused_moe.cuda_expert_tiers import (
     CudaExpertTiers,
     MixedExpertAllocation,
+    _num_moe_layers,
 )
 from vllm.model_executor.offloader.uva import UVAExpertStager
 
@@ -174,3 +177,37 @@ def test_finalized_replacement_parameter_preserves_the_staging_mapping():
     stager = UVAExpertStager(min_tokens=1, prefetch=True)
     staged = stager.maybe_stage(layer.w13_weight, 1, "w13")
     torch.testing.assert_close(staged, torch.full_like(staged, 7), rtol=0, atol=0)
+
+
+def test_num_moe_layers_handles_hybrid_patterns_and_dense_prefixes():
+    assert _num_moe_layers(SimpleNamespace(num_hidden_layers=52, first_k_dense_replace=4)) == 48
+    assert (
+        _num_moe_layers(
+            SimpleNamespace(
+                num_hidden_layers=52,
+                ffn_layer_types=["dense"] * 16 + ["moe"] * 36,
+            )
+        )
+        == 36
+    )
+    assert (
+        _num_moe_layers(
+            SimpleNamespace(
+                num_hidden_layers=4,
+                hybrid_layer_pattern="M-ME*EM-",
+            )
+        )
+        == 2
+    )
+    assert (
+        _num_moe_layers(
+            SimpleNamespace(
+                num_hidden_layers=4,
+                hybrid_override_pattern="MEM*E",
+            )
+        )
+        == 2
+    )
+    with pytest.raises(ValueError, match="consecutive MoE decoder layers"):
+        _num_moe_layers(SimpleNamespace(num_hidden_layers=32, moe_layer_freq=2))
+
