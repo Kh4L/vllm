@@ -5,13 +5,33 @@ the flag, a budget, UVA and a platform that implements the tiers, and only
 with EPLB, which places the experts."""
 
 import pytest
+from transformers import PreTrainedConfig
 
 import vllm.config.parallel as parallel_config_module
 from vllm.config import ParallelConfig, VllmConfig, set_current_vllm_config
 from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig, UVAOffloadConfig
 from vllm.config.parallel import EPLBConfig
 from vllm.model_executor.layers.fused_moe import expert_slot_tiers as est
+from vllm.model_executor.layers.fused_moe.cuda_expert_tiers import _num_moe_layers
 from vllm.platforms.interface import Platform, PlatformEnum
+
+
+@pytest.mark.parametrize(
+    ("layout", "expected"),
+    [
+        ({"first_k_dense_replace": 1}, 3),
+        ({"ffn_layer_types": ["dense", "moe", "dense", "moe"]}, 2),
+        ({"hybrid_layer_pattern": "M-ME*EM-"}, 2),
+        ({"hybrid_override_pattern": "MEM*E"}, 2),
+    ],
+)
+def test_cuda_tiers_budget_only_moe_layers(layout, expected):
+    assert _num_moe_layers(PreTrainedConfig(num_hidden_layers=4, **layout)) == expected
+
+
+def test_cuda_tiers_reject_unsupported_moe_frequency():
+    with pytest.raises(ValueError, match="consecutive MoE decoder layers"):
+        _num_moe_layers(PreTrainedConfig(num_hidden_layers=4, moe_layer_freq=2))
 
 
 def _config(gb=1.0, per_expert=True, **kwargs) -> OffloadConfig:
