@@ -86,7 +86,7 @@ def _make_runner(**overrides: Any) -> Any:
         decode_context_parallel_size=1,
         decode_context_parallel_group_sizes={},
         _pcp_attention_auto=False,
-        eplb_config=SimpleNamespace(log_balancedness=True),
+        eplb_config=SimpleNamespace(log_balancedness=True, state_path=None),
     )
     runner.compilation_config = CompilationConfig(mode=CompilationMode.NONE)
     runner.vllm_config = SimpleNamespace(

@@ -152,6 +152,31 @@ class XPUPlatformBase(Platform):
         return "vllm.v1.hisparse.backend.XPUHiSparseBackend"
 
     @classmethod
+    def supports_expert_slot_tiers(cls) -> bool:
+        return True
+
+    @classmethod
+    def get_expert_slot_tiers(
+        cls,
+        layer_name,
+        moe_config,
+        expert_map_manager,
+        quant_method,
+        moe_quant_params,
+        offload_config,
+    ):
+        from vllm.model_executor.layers.fused_moe.xpu_expert_tiers import maybe_tier
+
+        return maybe_tier(
+            layer_name,
+            moe_config,
+            expert_map_manager,
+            quant_method,
+            moe_quant_params,
+            offload_config,
+        )
+
+    @classmethod
     def import_kernels(cls) -> None:
         # vllm_xpu_kernels registers XPU ops at module import.
         pass

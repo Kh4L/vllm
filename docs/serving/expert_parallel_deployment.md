@@ -295,9 +295,11 @@ Configure EPLB with the `--eplb-config` argument, which accepts a JSON string. T
 | `draft_num_redundant_experts` | Redundant expert count for a speculative MoE draft; inherits a valid target count for matching routed expert counts, otherwise computed when unset. Invalid explicit values fail validation with a suggested minimum when possible. Ignored without a speculative MoE draft. | `auto` |
 | `use_async` | Use non-blocking EPLB with policy computation in a persistent CPU subprocess per worker | `true` |
 | `policy` | The policy type for expert parallel load balancing: `"default"` or `"lpt_2d"` (see [Decode and prefill aware incremental policy](#decode-and-prefill-aware-incremental-policy)) | `"default"` |
-| `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto) | `null` |
+| `communicator` | Backend for expert weight transfers: `"torch_nccl"`, `"torch_gloo"`, `"torch_xccl"` (XPU), `"pynccl"`, `"nixl"`, `"symm_mem"`, or `null` (auto). Async EPLB refuses the device P2P backends (`"torch_nccl"`, `"pynccl"`, `"torch_xccl"`); on XPU, auto selects `"torch_gloo"` with `use_async` and `"torch_xccl"` without | `null` |
 | `initial_placement` | Expert placement plan (`.npz`) the MoE layers load their experts in and start from; a bare file name that is not an existing file finds the plans vLLM ships. The plan is checked at startup and sets `num_redundant_experts` when it is unset. Only models that load their weights in a given placement accept it (today: DeepSeek-V4.1 with `--moe-backend aiter_mega_moe` on ROCm). See [Static expert placement](#static-expert-placement) | `null` |
 | `rebalance` | Rearrange experts from the recorded load every `step_interval` steps. `false` keeps the initial placement for the whole run: no load recording, no migration, no transfer buffer or EPLB process group | `true` |
+| `tier_hysteresis` | With expert slots in tiers (for example `--cpu-offload-per-expert`), a rearrangement moves an expert from a slow slot into a rank's least-loaded fast slot only while it carries more than this times that expert's load | `1.1` |
+| `state_path` | JSON file of the expert loads per MoE layer. At start the experts are placed by the loads found in it (one blocking rearrangement before the memory profile); each rearrangement writes the loads of the window it used. A missing or unreadable file starts from the identity placement | `null` |
 
 Async EPLB (`"use_async": true`, the default) runs policy computation in one persistent CPU subprocess per worker to isolate it from the inference worker's Python GIL. The policy and its CPU inputs must be serializable. Load collection, device-to-host copies, and expert migration retain their existing execution paths. The child limits native CPU thread pools to one thread; CPU core contention still depends on the deployment's CPU allocation. A failed or timed-out child reports an async worker error. Policy state is copied at startup and subsequently owned by the child; synchronous EPLB (`"use_async": false`) and profiling calls continue using the original policy instance in the inference worker. The 60-second IPC timeout covers the handshake or a planning request from sending through the complete response. Engine shutdown explicitly stops and reaps the planner. Custom policies holding locks or other process-local resources need [serialization support](../design/plugin_system.md); existing plugins may require adaptation to this default. There is no separate planner-process switch or automatic thread fallback.
 
@@ -400,6 +402,27 @@ This overhead equals `NUM_MOE_LAYERS * BYTES_PER_EXPERT * (NUM_TOTAL_EXPERTS + N
 For DeepSeekV3, this is approximately `2.4 GB` for one redundant expert per EP rank.
 
 The `symm_mem` communicator requires all EP ranks in one NVLink domain (MNNVL across nodes). It allocates its one-layer receive buffer in symmetric memory instead of regular memory, and senders write into it directly, so it uses no more memory than the other backends.
+
+### Expert slot tiers (per-expert CPU offload)
+
+With `--cpu-offload-per-expert`, `--cpu-offload-gb` is spent on routed expert
+slots instead of whole parameters in module order: every MoE decoder layer
+keeps the same number of its local slots in pinned host memory, read by the
+kernels through UVA, and the rest in device memory. EPLB places the experts:
+after each rearrangement the most-loaded experts of each rank sit in its device
+slots (`tier_hysteresis`), and with `state_path` the placement survives
+restarts. It works on a single GPU too, where the tiers are EPLB's only work.
+
+Supported on XPU with int4 GPTQ/AutoRound and compressed-tensors pack-quantized
+int4 (symmetric, group) experts; other platforms and methods keep their experts
+in device memory and log why.
+
+```bash
+vllm serve <int4 GPTQ MoE model> \
+  --enable-expert-parallel --enable-eplb \
+  --cpu-offload-gb 18 --cpu-offload-per-expert \
+  --eplb-config '{"state_path": "eplb-loads.json"}'
+```
 
 ### Example Command
 
