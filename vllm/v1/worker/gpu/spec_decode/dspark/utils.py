@@ -81,20 +81,13 @@ def _get_dspark_parallel_config(
     )
 
 
-def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+def _get_dspark_vllm_config(vllm_config: VllmConfig) -> VllmConfig:
     speculative_config = vllm_config.speculative_config
     assert speculative_config is not None
     draft_model_config = speculative_config.draft_model_config
 
-    from vllm.compilation.backends import set_model_tag
-    from vllm.model_executor.model_loader import get_model
     from vllm.model_executor.models.qwen3_dflash import dflash_has_any_non_causal
     from vllm.model_executor.models.utils import get_draft_quant_config
-    from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
-        get_target_lm_head,
-        maybe_share_target_embed,
-        share_target_lm_head,
-    )
 
     draft_attention_backend = _resolve_dspark_attention_backend(
         draft_model_config,
@@ -105,12 +98,6 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
     draft_vllm_config = speculative_config.apply_draft_overrides(
         replace(
             vllm_config,
-            parallel_config=_get_dspark_parallel_config(
-                vllm_config.parallel_config,
-                speculative_config.draft_parallel_config.tensor_parallel_size,
-                draft_model_config,
-                speculative_config.draft_enable_eplb,
-            ),
             attention_config=replace(
                 vllm_config.attention_config,
                 use_non_causal=dflash_has_any_non_causal(draft_model_config.hf_config),
@@ -127,9 +114,33 @@ def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Mo
             load_config=get_draft_load_config(vllm_config),
         )
     )
+    # Target metadata remains in this config. Apply draft parallelism only after
+    # target validation, as in apply_draft_eplb_overrides.
+    draft_vllm_config.parallel_config = _get_dspark_parallel_config(
+        draft_vllm_config.parallel_config,
+        speculative_config.draft_parallel_config.tensor_parallel_size,
+        draft_model_config,
+        speculative_config.draft_enable_eplb,
+    )
     # VllmConfig post-init restores the target's quant config because the target
     # config is retained for DSpark's target-layer metadata, so we must override it.
     draft_vllm_config.quant_config = get_draft_quant_config(vllm_config)
+    return draft_vllm_config
+
+
+def load_dspark_model(target_model: nn.Module, vllm_config: VllmConfig) -> nn.Module:
+    from vllm.compilation.backends import set_model_tag
+    from vllm.model_executor.model_loader import get_model
+    from vllm.v1.worker.gpu.spec_decode.eagle.utils import (
+        get_target_lm_head,
+        maybe_share_target_embed,
+        share_target_lm_head,
+    )
+
+    speculative_config = vllm_config.speculative_config
+    assert speculative_config is not None
+    draft_model_config = speculative_config.draft_model_config
+    draft_vllm_config = _get_dspark_vllm_config(vllm_config)
 
     with set_model_tag("dspark_head"):
         draft_model = get_model(

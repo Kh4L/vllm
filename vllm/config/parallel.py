@@ -452,6 +452,9 @@ class ParallelConfig:
     - "passthrough": No all2all at all: the MoE backend dispatches and combines
       itself (e.g. the FlashInfer MoE-EP megakernels). Bound automatically for
       such MoE backends; not selectable from the CLI."""
+    _eplb_communicator_auto: bool = Field(default=False, repr=False)
+    """The platform picked the communicator before the offload mode was known."""
+
     _all2all_backend_auto_one_sided: bool = Field(default=False, repr=False)
     """Whether "auto" picked "flashinfer_nvlink_one_sided"; VllmConfig falls
     back to "allgather_reducescatter" for models it does not support."""
@@ -1398,6 +1401,7 @@ class ParallelConfig:
         """
         ignored_factors = {
             # Derived/runtime topology, networking, or launch details
+            "_eplb_communicator_auto",
             "data_parallel_rank",
             "data_parallel_rank_local",
             "data_parallel_size_local",
@@ -1605,6 +1609,8 @@ class ParallelConfig:
             )
 
         if self.enable_eplb:
+            if self.eplb_config.communicator is None:
+                self._eplb_communicator_auto = True
             current_platform.check_and_update_eplb_config(self)
 
     @property

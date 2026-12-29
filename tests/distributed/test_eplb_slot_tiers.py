@@ -49,8 +49,8 @@ def test_tiered_weight_addresses_slots_across_parts():
         assert torch.equal(w[s], rows[s])
     w[5].copy_(torch.tensor([-1.0, -2.0]))
     assert torch.equal(w.parts[1][1], torch.tensor([-1.0, -2.0]))
-    w.rows_written([1, 4, 5])  # only the slow ones are reported
-    assert written == [4, 5]
+    w.rows_written([1, 4, 5])
+    assert written == [1, 4, 5]
     with pytest.raises(IndexError):
         w[6]
     u8 = TieredExpertWeight([torch.zeros(2, 3, dtype=torch.int8)] * 2).view(torch.uint8)
@@ -144,7 +144,7 @@ def test_one_rank_rearrangement_moves_hot_experts_into_fast_slots(monkeypatch):
     assert set(phy2log[0, :3].tolist()) == {5, 6, 7}
     assert phy2log[1, :3].tolist() == [0, 1, 2]  # already the hottest
     assert physical_rows_hold(model, state)
-    assert written and all(s >= 3 for s in written)  # slow slots were written
+    assert set(written) == {0, 1, 2, 5, 6, 7}
     # the same load again: nothing moves, nothing is written
     written.clear()
     _window(state, [[1, 1, 1, 0, 2, 40, 50, 60], [9, 8, 7, 1, 1, 1, 1, 1]])

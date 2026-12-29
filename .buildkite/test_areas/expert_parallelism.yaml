@@ -27,6 +27,10 @@ steps:
   - vllm/model_executor/layers/fused_moe/expert_slot_tiers.py
   - vllm/model_executor/layers/fused_moe/routed_experts.py
   - vllm/model_executor/offloader/base.py
+  - vllm/model_executor/offloader/uva.py
+  - vllm/model_executor/layers/fused_moe/cuda_expert_tiers.py
+  - tests/model_executor/offloader/test_uva_stage_prefetch.py
+  - tests/model_executor/offloader/test_expert_slot_tiers.py
   - vllm/config/offload.py
   - vllm/config/vllm.py
   commands:
@@ -37,6 +41,8 @@ steps:
   - pytest -v -s tests/distributed/test_eplb_int4_wna16.py
   - pytest -v -s tests/distributed/test_eplb_state_file.py
   - pytest -v -s tests/distributed/test_eplb_slot_tiers.py
+  - pytest -v -s tests/model_executor/offloader/test_uva_stage_prefetch.py
+  - pytest -v -s tests/model_executor/offloader/test_expert_slot_tiers.py
   mirror:
     amd:
       automatic_shard: true
@@ -55,6 +61,23 @@ steps:
       - vllm/config/parallel.py
       - vllm/platforms/interface.py
       - vllm/platforms/rocm.py
+
+- label: ":nvidia: (GH200) CUDA Expert Tier Storage"
+  key: cuda-expert-tier-storage
+  depends_on:
+  - arm64-image-build
+  timeout_in_minutes: 15
+  device: gh200
+  working_dir: "/vllm-workspace/"
+  source_file_dependencies:
+  - vllm/utils/vmm_driver.py
+  - vllm/distributed/eplb/expert_weights.py
+  - vllm/distributed/eplb/rebalance_execute.py
+  - vllm/model_executor/layers/fused_moe/cuda_expert_tiers.py
+  - vllm/model_executor/offloader/uva.py
+  - tests/kernels/moe/test_cuda_expert_tiers.py
+  commands:
+  - pytest -v -s tests/kernels/moe/test_cuda_expert_tiers.py
 
 - label: ":nvidia: (L4) [Nightly] EPLB Execution"
   key: eplb-execution

@@ -12,6 +12,7 @@ experts across the tiers.
 """
 
 from abc import ABC, abstractmethod
+from collections.abc import Sequence
 from typing import TYPE_CHECKING, Any
 
 import torch
@@ -21,15 +22,24 @@ from vllm.platforms import current_platform
 
 if TYPE_CHECKING:
     from vllm.config.offload import OffloadConfig
+    from vllm.distributed.eplb.expert_weights import ExpertWeight
 
 logger = init_logger(__name__)
 
 
 class ExpertSlotTiers(ABC):
-    """One MoE layer's local expert slots across tiers. The layer's parameters
-    are created for the first `num_fast` slots only."""
+    """One MoE layer's local expert slots across tiers."""
 
     num_fast: int
+
+    @property
+    def num_weight_slots(self) -> int:
+        """Slots held in the layer's parameters during weight loading."""
+        return self.num_fast
+
+    def expert_weights(self, weights: list[torch.Tensor]) -> Sequence["ExpertWeight"]:
+        """Views of the finalized parameters for EPLB's row transfers."""
+        return weights
 
     @abstractmethod
     def attach(self, layer: torch.nn.Module) -> None:

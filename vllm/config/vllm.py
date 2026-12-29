@@ -3702,6 +3702,22 @@ class VllmConfig:
                     "--enable-eplb (with --enable-expert-parallel), on one "
                     "rank too."
                 )
+            if (
+                current_platform.is_cuda()
+                and self.model_config is not None
+                and self.model_config.enable_sleep_mode
+            ):
+                raise ValueError("CUDA expert tiers do not support sleep mode.")
+            if pc.eplb_config.rebalance and pc.eplb_config.communicator in (
+                "nixl",
+                "symm_mem",
+            ):
+                if not pc._eplb_communicator_auto:
+                    raise ValueError(
+                        f"{pc.eplb_config.communicator} cannot register tiered "
+                        "expert weights. Use torch_gloo or omit the communicator."
+                    )
+                pc.eplb_config.communicator = "torch_gloo"
             if pc.enable_elastic_ep:
                 # Elastic EP reshards expert weights by data_ptr(); tiered
                 # slots span two storages and have none.

@@ -66,6 +66,25 @@ def _vllm_config(offload: OffloadConfig, eplb: bool, **parallel) -> VllmConfig:
     return VllmConfig(parallel_config=parallel_config, offload_config=offload)
 
 
+def test_tier_communicator_auto_avoids_nixl(tiered):
+    tiered.setattr("vllm.distributed.nixl_utils.is_nixl_available", lambda: True)
+    pc = ParallelConfig(enable_eplb=True, enable_expert_parallel=True)
+    assert pc.eplb_config.communicator == "nixl"
+    config = VllmConfig(parallel_config=pc, offload_config=_config())
+    assert config.parallel_config.eplb_config.communicator == "torch_gloo"
+
+
+@pytest.mark.parametrize("backend", ["nixl", "symm_mem"])
+def test_tier_communicator_rejects_explicit_registration(tiered, backend):
+    pc = ParallelConfig(
+        enable_eplb=True,
+        enable_expert_parallel=True,
+        eplb_config=EPLBConfig(communicator=backend),
+    )
+    with pytest.raises(ValueError, match="cannot register tiered"):
+        VllmConfig(parallel_config=pc, offload_config=_config())
+
+
 def test_selected_only_with_the_flag_a_budget_and_a_platform(tiered):
     assert est.selects_expert_tiers(_config())
     assert not est.selects_expert_tiers(_config(gb=0))

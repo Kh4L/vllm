@@ -45,14 +45,12 @@ class UVAOffloadConfig:
 
     cpu_offload_per_expert: bool = False
     """Spend `cpu_offload_gb` on routed expert slots instead of whole
-    parameters (XPU: int4 GPTQ/AutoRound and compressed-tensors int4 experts;
-    needs --enable-eplb). Every MoE decoder layer keeps the same number of its
-    local expert slots in pinned host memory, read by the kernels through
-    UVA, and the rest in device memory. EPLB places the experts: its load
-    statistics decide which experts take the device slots, its rearrangement
-    moves them, and with `--eplb-config` `state_path` the placement survives
-    restarts. Works on a single rank too. The budget goes to routed experts
-    only: `cpu_offload_params` is ignored. Refused when UVA is disabled
+    parameters. Requires --enable-eplb. Supports native NVFP4/MXFP4 on a
+    single CUDA GPU with host NUMA VMM, and int4 GPTQ/AutoRound or
+    compressed-tensors experts on XPU. EPLB moves hot experts into device
+    slots and keeps the rest in host memory accessible through UVA.
+    The budget applies only to routed experts. cpu_offload_params is ignored.
+    This mode requires UVA and fails when disabled
     (`VLLM_WEIGHT_OFFLOADING_DISABLE_UVA`)."""
 
     cpu_offload_stage_min_tokens: int = Field(default=0, ge=-1)

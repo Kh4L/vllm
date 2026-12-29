@@ -45,7 +45,10 @@ class _PrefetchRing:
         self.stream = mod.Stream(device)
         self.owner: list[int | None] = [None, None]
         self.ready: list[Any] = [None, None]
-        self.free: list[Any] = [None, None]
+        # The first copy also has a producer on the compute stream.
+        initialized = mod.Event()
+        initialized.record(mod.current_stream())
+        self.free: list[Any] = [initialized, initialized]
         self.last: int | None = None
         self.next: dict[int, torch.Tensor] = {}
         self.prev: torch.Tensor | None = None

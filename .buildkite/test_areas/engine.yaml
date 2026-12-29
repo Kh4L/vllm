@@ -19,6 +19,7 @@ steps:
   - vllm/sequence.py
   - vllm/triton_utils/
   - vllm/utils/
+  - vllm/v1/worker/gpu/spec_decode/dspark/utils.py
   - tests/engine
   - tests/test_sequence
   - tests/test_config

@@ -411,11 +411,11 @@ class ExpertTiers(ExpertSlotTiers):
         return weights
 
     def on_rows_written(self, slots: list[int]) -> None:
-        """EPLB wrote slow slots (on the current stream, between steps):
-        copies of the slow tier staged ahead of time are stale."""
+        """Invalidate staged slow-tier copies when EPLB writes their slots."""
         from vllm.model_executor.offloader.base import get_offloader
 
-        get_offloader().invalidate_staged()
+        if any(slot >= self.num_fast for slot in slots):
+            get_offloader().invalidate_staged()
 
 
 def remap_unrouted(

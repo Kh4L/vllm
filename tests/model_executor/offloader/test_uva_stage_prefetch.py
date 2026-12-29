@@ -17,6 +17,8 @@ import torch
 import torch.nn as nn
 
 from vllm.config import OffloadConfig, UVAOffloadConfig
+from vllm.distributed.eplb.expert_weights import TieredExpertWeight
+from vllm.distributed.eplb.rebalance_execute import copy_rows
 from vllm.model_executor.offloader import uva
 from vllm.model_executor.offloader.uva import UVAExpertStager, UVAOffloader
 
@@ -148,6 +150,20 @@ def test_ring_alternates_buffers(dev):
     assert len(stager._rings) == 1
 
 
+def test_initial_prefetch_waits_for_prior_weight_writes(dev):
+    """The first copy must not race a loader's pending compute-stream write."""
+    layers = _layers(1)
+    dev.compute.ops.append(lambda: layers[0].fill_(7) is not None)
+    stager = UVAExpertStager(min_tokens=1, prefetch=True)
+    reads = []
+    _step(stager, dev, layers, reads)
+    # Give the copy stream every opportunity to run before the producer.
+    while dev.streams[1].step():
+        pass
+    dev.drain()
+    assert len(reads) == 1 and reads[0][1]
+
+
 def test_layer_order_is_learned_from_the_calls(dev):
     stager = UVAExpertStager(min_tokens=1, prefetch=True)
     layers = _layers(5)
@@ -254,6 +270,20 @@ def test_invalidate_recopies_changed_weights(dev):
     stager, layers = _after_two_steps(dev)
     layers[0].data.fill_(-5.0)  # rewritten in place, e.g. a row of the swap
     stager.invalidate()
+    reads: list = []
+    _step(stager, dev, layers, reads)
+    dev.drain()
+    assert len(reads) == 4 and all(ok for _, ok, _ in reads)
+
+
+@pytest.mark.parametrize("slots", [[0, 1], [2, 3], [0, 3]])
+def test_tier_writes_refresh_the_whole_prefetched_tensor(dev, slots):
+    """A whole-weight staging buffer also caches rows in the fast tier."""
+    stager, layers = _after_two_steps(dev)
+    weight = TieredExpertWeight(
+        [layers[0][:2], layers[0][2:]], lambda _: stager.invalidate()
+    )
+    copy_rows([weight], slots, [torch.full_like(layers[0], -5)], slots)
     reads: list = []
     _step(stager, dev, layers, reads)
     dev.drain()

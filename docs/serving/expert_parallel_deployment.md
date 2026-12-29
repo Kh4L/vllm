@@ -413,9 +413,20 @@ after each rearrangement the most-loaded experts of each rank sit in its device
 slots (`tier_hysteresis`), and with `state_path` the placement survives
 restarts. It works on a single GPU too, where the tiers are EPLB's only work.
 
-Supported on XPU with int4 GPTQ/AutoRound and compressed-tensors pack-quantized
-int4 (symmetric, group) experts; other platforms and methods keep their experts
-in device memory and log why.
+XPU supports int4 GPTQ/AutoRound and compressed-tensors pack-quantized
+int4 (symmetric, group) experts. CUDA supports contiguous native NVFP4 and
+MXFP4 weights on one GPU with host NUMA virtual memory. Scales stay in HBM
+and move with their packed rows. CUDA sleep mode is unsupported.
+For dynamic tiers, omit the communicator or use `torch_gloo`. NIXL and
+symmetric memory require a single registered storage per expert tensor.
+To use target-only placement with DSpark, set `draft_enable_eplb` to
+`false` in the speculative configuration.
+
+```bash
+vllm serve <native-FP4-MoE-model> \
+  --enable-expert-parallel --enable-eplb \
+  --cpu-offload-per-expert --cpu-offload-gb 60
+```
 
 ```bash
 vllm serve <int4 GPTQ MoE model> \

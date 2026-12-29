@@ -27,9 +27,8 @@ class TieredExpertWeight:
     `[n_i, row]` tensor of the same dtype and row length, readable and writable
     from the device (a host part through a UVA view).
 
-    `on_rows_written(slots)` is called after EPLB wrote rows into the slower
-    tiers, so a cache of their contents (such as a staged device copy) can be
-    dropped.
+    `on_rows_written(slots)` is called after EPLB writes rows in any tier,
+    so a cache of their contents (such as a staged device copy) can be dropped.
     """
 
     def __init__(
@@ -87,9 +86,9 @@ class TieredExpertWeight:
         )
 
     def rows_written(self, slots: Iterable[int]) -> None:
-        slow = [s for s in slots if s >= self.parts[0].shape[0]]
-        if slow and self.on_rows_written is not None:
-            self.on_rows_written(slow)
+        changed = list(slots)
+        if changed and self.on_rows_written is not None:
+            self.on_rows_written(changed)
 
 
 ExpertWeight: TypeAlias = torch.Tensor | TieredExpertWeight
