@@ -13,6 +13,9 @@ from vllm.config.offload import OffloadConfig, PrefetchOffloadConfig, UVAOffload
 from vllm.config.parallel import EPLBConfig
 from vllm.model_executor.layers.fused_moe import expert_slot_tiers as est
 from vllm.model_executor.layers.fused_moe.cuda_expert_tiers import _num_moe_layers
+from vllm.model_executor.layers.fused_moe.experts.flashinfer_cutedsl_mxfp4_moe import (
+    FlashInferCuteDSLMxfp4Experts,
+)
 from vllm.platforms.interface import Platform, PlatformEnum
 
 
@@ -69,6 +72,7 @@ class _NoTierPlatform(_TierPlatform):
 def tiered(monkeypatch):
     monkeypatch.setattr(est, "current_platform", _TierPlatform())
     monkeypatch.setattr(parallel_config_module, "current_platform", _TierPlatform())
+    monkeypatch.setattr("vllm.config.vllm.current_platform", _TierPlatform())
     monkeypatch.setattr(
         "vllm.utils.platform_utils.is_uva_available", lambda: True, raising=True
     )
@@ -170,3 +174,43 @@ def test_the_platform_decides_per_layer(tiered):
         assert est.maybe_expert_slot_tiers("layer", None, None, None, {}) is tiers
     with set_current_vllm_config(_vllm_config(_config(per_expert=False), eplb=False)):
         assert est.maybe_expert_slot_tiers("layer", None, None, None, {}) is None
+
+
+def test_cutedsl_mxfp4_eplb_requires_single_rank_tiers(tiered):
+    from vllm.model_executor.layers.fused_moe.config import FusedMoEParallelConfig
+
+    supports = FlashInferCuteDSLMxfp4Experts._supports_parallel_config
+    parallel = FusedMoEParallelConfig.make_no_parallel()
+    assert supports(parallel)
+    parallel.enable_eplb = True
+    assert not supports(parallel)
+    with set_current_vllm_config(_vllm_config(_config(), eplb=True)):
+        assert supports(parallel)
+        parallel.ep_size = 2
+        assert not supports(parallel)
+
+
+def test_cutedsl_mxfp4_rebalance_updates_live_packed_weights_and_scales():
+    import torch
+
+    from vllm.model_executor.layers.fused_moe.cuda_expert_tiers import CudaExpertTiers
+
+    layer = torch.nn.Module()
+    packed = torch.zeros(4, 256, 128, dtype=torch.uint8)
+    scales = torch.arange(4 * 256 * 8, dtype=torch.uint8).view(4, 256, 8)
+    w1, w2, s1, s2, _, _ = FlashInferCuteDSLMxfp4Experts.prepare_mxfp4_weights(
+        layer, packed, packed.clone(), scales, scales.clone(), None, None, None
+    )
+    layer.w13_weight, layer.w2_weight = w1, w2
+    layer.w13_weight_scale, layer.w2_weight_scale = s1, s2
+    layer.expert_tiers = CudaExpertTiers(num_slots=4, host_budget=0)
+    layer.expert_tiers.num_fast = 3
+    weights = FlashInferCuteDSLMxfp4Experts.eplb_expert_weights(layer)
+    assert weights is not None and len(weights) == 4
+    for weight, tensor in zip(weights, (w1, w2, s1, s2)):
+        assert weight.tier_sizes == (3, 1)
+        assert weight[0].data_ptr() == tensor.data_ptr()
+        weight[3].fill_(17)
+        expert_axis = -1 if tensor.ndim == 6 else 0
+        assert torch.all(tensor.select(expert_axis, 3) == 17)
+        assert not torch.all(tensor.select(expert_axis, 2) == 17)

@@ -147,12 +147,17 @@ class CudaExpertTiers(ExpertSlotTiers):
         if num_slow == 0:
             self.hbm_bytes = row_bytes * self.num_slots
             return
+        device = params[0].device
+        if device.type != "cuda" or any(p.device != device for p in params):
+            raise ValueError("CUDA tiers require weights on the same CUDA device")
+        assert device.index is not None
+        # VMM cannot reuse cached PyTorch blocks from earlier layers.
+        torch.accelerator.synchronize(device)
+        torch.accelerator.empty_cache()
         host_bytes = hbm_bytes = 0
         for name, param in zip(names, params):
-            if param.device.type != "cuda" or param.device.index is None:
-                raise ValueError("CUDA tiers require weights on a CUDA device")
             allocation = MixedExpertAllocation(
-                tuple(param.shape), param.dtype, self.num_fast, param.device.index
+                tuple(param.shape), param.dtype, self.num_fast, device.index
             )
             data = allocation.tensor()
             data.copy_(param.data)

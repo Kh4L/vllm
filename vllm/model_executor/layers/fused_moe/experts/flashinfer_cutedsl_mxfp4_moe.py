@@ -8,6 +8,7 @@ import torch
 from packaging.version import Version
 
 import vllm.model_executor.layers.fused_moe.modular_kernel as mk
+from vllm.distributed.eplb.expert_weights import ExpertWeight
 from vllm.logger import init_logger
 from vllm.model_executor.layers.fused_moe.activation import MoEActivation
 from vllm.model_executor.layers.fused_moe.config import (
@@ -304,7 +305,32 @@ class FlashInferCuteDSLMxfp4Experts(mk.FusedMoEExpertsModular):
 
     @staticmethod
     def _supports_parallel_config(moe_parallel_config: FusedMoEParallelConfig) -> bool:
-        return not moe_parallel_config.enable_eplb
+        if not moe_parallel_config.enable_eplb:
+            return True
+        from vllm.model_executor.layers.fused_moe.expert_slot_tiers import (
+            tier_offload_config,
+        )
+
+        return moe_parallel_config.ep_size == 1 and tier_offload_config() is not None
+
+    @staticmethod
+    def eplb_expert_weights(layer: torch.nn.Module) -> list[ExpertWeight] | None:
+        tiers = getattr(layer, "expert_tiers", None)
+        if tiers is None:
+            return None
+
+        # Undo only the final permutation in _mma_scales. EPLB must move the
+        # live 128x4 tiles together with the packed weights, without a copy.
+        rows = []
+        for name in ("w13_weight", "w2_weight", "w13_weight_scale", "w2_weight_scale"):
+            weight = getattr(layer, name).detach()
+            if name.endswith("_scale"):
+                weight = weight.permute(5, 2, 4, 0, 1, 3)
+            if weight.shape[0] != tiers.num_weight_slots or not weight.is_contiguous():
+                raise ValueError(f"Expected contiguous CuTe-DSL expert rows for {name}")
+            rows.append(weight.view(tiers.num_weight_slots, -1))
+        logger.info_once("Using tiered CuTe-DSL MXFP4 weights and scales for EPLB")
+        return tiers.expert_weights(rows)
 
     def finalize_weight_and_reduce_impl(self) -> mk.TopKWeightAndReduce:
         return TopKWeightAndReduceNoOP()
